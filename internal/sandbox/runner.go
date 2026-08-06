@@ -41,15 +41,27 @@ func NewRunner(workspaceDir string) *Runner {
 	return &Runner{workspaceDir: workspaceDir}
 }
 
-// Run executes a single registered tool against the workspace in a sandbox container.
+// Run executes a single registered tool against the workspace.
+// When tool.Sandbox is true, the tool runs inside a Docker container with network
+// isolation, read-only mount, and resource limits (requires a pre-built sandbox image).
+// When tool.Sandbox is false, the tool runs directly on the host using exec.Command —
+// faster and requires no Docker images, but without isolation (suitable for local dev).
 func (r *Runner) Run(ctx context.Context, tool config.ToolConfig) (*ToolResult, error) {
 	timeout := time.Duration(tool.TimeoutSeconds) * time.Second
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	if tool.Sandbox {
+		return r.runInSandbox(ctx, tool)
+	}
+	return r.runDirect(ctx, tool)
+}
+
+// runInSandbox executes the tool inside a Docker container.
+// Requires a pre-built image named "<tool-name>-sandbox:latest".
+func (r *Runner) runInSandbox(ctx context.Context, tool config.ToolConfig) (*ToolResult, error) {
 	image := fmt.Sprintf("%s-sandbox:latest", tool.Name)
 
-	// Build docker run command
 	args := []string{
 		"run", "--rm",
 		"--network=none",
@@ -67,22 +79,42 @@ func (r *Runner) Run(ctx context.Context, tool config.ToolConfig) (*ToolResult, 
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	// Pass DOCKER_HOST from environment so Colima socket is used when set.
-	// If DOCKER_HOST is not set in the process env, docker falls back to /var/run/docker.sock.
 	if dockerHost := os.Getenv("DOCKER_HOST"); dockerHost != "" {
 		cmd.Env = append(os.Environ(), "DOCKER_HOST="+dockerHost)
 	}
 
+	return r.execute(ctx, cmd, &stdout, &stderr, tool)
+}
+
+// runDirect executes the tool directly on the host without Docker isolation.
+// The tool runs with the workspace directory as its working directory.
+// WARNING: only use for trusted tools on local dev; external code may abuse tool configs.
+func (r *Runner) runDirect(ctx context.Context, tool config.ToolConfig) (*ToolResult, error) {
+	cmdArgs := append([]string{}, tool.Args...)
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, tool.Command, cmdArgs...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	// Only set working directory if it exists; non-sandbox tools may not need a workspace.
+	if r.workspaceDir != "" {
+		if _, err := os.Stat(r.workspaceDir); err == nil {
+			cmd.Dir = r.workspaceDir
+		}
+	}
+
+	return r.execute(ctx, cmd, &stdout, &stderr, tool)
+}
+
+// execute runs a prepared command and converts its output into a ToolResult.
+func (r *Runner) execute(ctx context.Context, cmd *exec.Cmd, stdout, stderr *bytes.Buffer, tool config.ToolConfig) (*ToolResult, error) {
 	startTime := time.Now()
 	runErr := cmd.Run()
-	duration := time.Since(startTime)
-	_ = duration
+	_ = time.Since(startTime)
 
 	rawOutput := stdout.String()
 	if stderr.Len() > 0 {
 		rawOutput += "\n[stderr]\n" + stderr.String()
 	}
-	// Truncate to 64KB
 	if len(rawOutput) > 65536 {
 		rawOutput = rawOutput[:65536] + "\n[output truncated]"
 	}
@@ -97,7 +129,6 @@ func (r *Runner) Run(ctx context.Context, tool config.ToolConfig) (*ToolResult, 
 	}
 
 	if runErr != nil {
-		// Non-zero exit code = tool found issues (failed) not crash
 		exitErr, ok := runErr.(*exec.ExitError)
 		if !ok {
 			return &ToolResult{

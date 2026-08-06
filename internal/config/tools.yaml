@@ -1,16 +1,21 @@
 version: "1.0"
-# Note: tools with sandbox: true require pre-built Docker images (e.g. typecheck-sandbox:latest).
-# Until sandbox images are built, set enabled: false to suppress Docker pull errors.
-# To build images: docker build -t typecheck-sandbox:latest ./sandbox/images/typecheck
+# Tool execution modes:
+#   sandbox: true— runs inside Docker container (isolated, requires pre-built image)
+#   sandbox: false — runs directly on host (no Docker needed, suitable for local dev)
+#
+# Important: tsc and eslint require a FULL project checkout with node_modules to run.
+# They cannot meaningfully analyze a diff snippet without the complete source tree.
+# To use them, point workspaceDir at a checked-out copy of the repo being reviewed.
+# For now they are disabled; re-enable when workspace checkout is implemented.
 tools:
   - name: typecheck
     description: "TypeScript type checking via tsc"
     command: "tsc"
     args: ["--noEmit", "--pretty", "false"]
     timeout_seconds: 60
-    sandbox: true
+    sandbox: false
     output_format: "text"
-    enabled: false # requires typecheck-sandbox:latest image
+    enabled: false # needs full repo checkout with node_modules; diff-only analysis not supported
     languages: ["typescript"]
 
   - name: eslint
@@ -18,9 +23,9 @@ tools:
     command: "eslint"
     args: [".", "--format=json", "--max-warnings=0"]
     timeout_seconds: 60
-    sandbox: true
+    sandbox: false
     output_format: "json"
-    enabled: false # requires eslint-sandbox:latest image
+    enabled: false # needs full repo checkout with node_modules; diff-only analysis not supported
     languages: ["javascript", "typescript"]
 
   - name: golangci-lint
@@ -28,9 +33,9 @@ tools:
     command: "golangci-lint"
     args: ["run", "--out-format=json", "--timeout=60s"]
     timeout_seconds: 120
-    sandbox: true
+    sandbox: false
     output_format: "json"
-    enabled: false # requires golangci-lint-sandbox:latest image
+    enabled: false # needs full repo checkout; install golangci-lint first
     languages: ["go"]
 
   - name: secret_scan
@@ -38,7 +43,7 @@ tools:
     command: "secret-scan"
     args: ["--format=json"]
     timeout_seconds: 30
-    sandbox: true
+    sandbox: false
     output_format: "json"
-    enabled: false # requires secret-scan-sandbox:latest image
+    enabled: false # secret-scan binary not installed; regex-based scanning is done in preprocessor.go
     languages: []
