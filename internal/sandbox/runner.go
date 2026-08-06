@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -66,6 +67,11 @@ func (r *Runner) Run(ctx context.Context, tool config.ToolConfig) (*ToolResult, 
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	// Pass DOCKER_HOST from environment so Colima socket is used when set.
+	// If DOCKER_HOST is not set in the process env, docker falls back to /var/run/docker.sock.
+	if dockerHost := os.Getenv("DOCKER_HOST"); dockerHost != "" {
+		cmd.Env = append(os.Environ(), "DOCKER_HOST="+dockerHost)
+	}
 
 	startTime := time.Now()
 	runErr := cmd.Run()

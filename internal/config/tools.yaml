@@ -1,4 +1,7 @@
 version: "1.0"
+# Note: tools with sandbox: true require pre-built Docker images (e.g. typecheck-sandbox:latest).
+# Until sandbox images are built, set enabled: false to suppress Docker pull errors.
+# To build images: docker build -t typecheck-sandbox:latest ./sandbox/images/typecheck
 tools:
   - name: typecheck
     description: "TypeScript type checking via tsc"
@@ -7,7 +10,7 @@ tools:
     timeout_seconds: 60
     sandbox: true
     output_format: "text"
-    enabled: true
+    enabled: false # requires typecheck-sandbox:latest image
     languages: ["typescript"]
 
   - name: eslint
@@ -17,7 +20,7 @@ tools:
     timeout_seconds: 60
     sandbox: true
     output_format: "json"
-    enabled: true
+    enabled: false # requires eslint-sandbox:latest image
     languages: ["javascript", "typescript"]
 
   - name: golangci-lint
@@ -27,7 +30,7 @@ tools:
     timeout_seconds: 120
     sandbox: true
     output_format: "json"
-    enabled: true
+    enabled: false # requires golangci-lint-sandbox:latest image
     languages: ["go"]
 
   - name: secret_scan
@@ -37,5 +40,5 @@ tools:
     timeout_seconds: 30
     sandbox: true
     output_format: "json"
-    enabled: true
+    enabled: false # requires secret-scan-sandbox:latest image
     languages: []

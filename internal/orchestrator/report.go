@@ -5,10 +5,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/codereview/agent/internal/engine"
 	"github.com/codereview/agent/internal/store"
 )
 
-// ReportGenerator produces Markdown review reports.
+// ReportGenerator produces structured Markdown review reports.
 type ReportGenerator struct {
 	obj *store.ObjectStore
 }
@@ -18,19 +19,27 @@ func NewReportGenerator(obj *store.ObjectStore) *ReportGenerator {
 	return &ReportGenerator{obj: obj}
 }
 
-// Generate produces a Markdown report for a completed task.
-func (g *ReportGenerator) Generate(task *store.ReviewTask, comments []*store.ReviewComment, prTitle string) string {
+// Generate produces a structured Markdown report combining the global analysis
+// (whole-PR pass) with per-file detailed findings.
+func (g *ReportGenerator) Generate(task *store.ReviewTask, comments []*store.ReviewComment, prTitle string, global *engine.GlobalAnalysis) string {
 	var sb strings.Builder
 
-	sb.WriteString("# Code Review Report\n\n")
-	sb.WriteString(fmt.Sprintf("**PR**: %s #%d (`%s`)\n", task.Repo, task.PRNumber, task.HeadSHA[:12]))
-	if prTitle != "" {
-		sb.WriteString(fmt.Sprintf("**Title**: %s\n", prTitle))
-	}
-	sb.WriteString(fmt.Sprintf("**Reviewed**: %s\n", time.Now().UTC().Format(time.RFC3339)))
+	// ---- Header ----
+	sb.WriteString("# AI Code Review Report\n\n")
+	sb.WriteString(fmt.Sprintf("**PR**: %s #%d\n", task.Repo, task.PRNumber))
+	sb.WriteString(fmt.Sprintf("**Title**: %s\n", prTitle))
+	sb.WriteString(fmt.Sprintf("**Reviewed head**: `%s`\n", task.HeadSHA))
+	sb.WriteString(fmt.Sprintf("**Reviewed at**: %s\n", time.Now().UTC().Format("2006-01-02 15:04 UTC")))
 	sb.WriteString(fmt.Sprintf("**Budget used**: %d / %d cost_units\n\n", task.BudgetUsed, task.BudgetLimit))
 	sb.WriteString("---\n\n")
 
+	// ---- Global analysis (structured overview) ----
+	if global != nil && strings.TrimSpace(global.Raw) != "" {
+		sb.WriteString(global.Raw)
+		sb.WriteString("\n\n---\n\n")
+	}
+
+	// ---- Detailed per-file findings ----
 	var highComments, refComments []*store.ReviewComment
 	for _, c := range comments {
 		if c.Confidence == "high" {
@@ -40,19 +49,21 @@ func (g *ReportGenerator) Generate(task *store.ReviewTask, comments []*store.Rev
 		}
 	}
 
-	if len(highComments) == 0 && len(refComments) == 0 {
+	if len(highComments) == 0 && len(refComments) == 0 && global == nil {
 		sb.WriteString("✅ No issues found.\n\n")
 	}
 
 	if len(highComments) > 0 {
-		sb.WriteString(fmt.Sprintf("## High Confidence Findings(%d)\n\n", len(highComments)))
+		sb.WriteString(fmt.Sprintf("## Detailed Findings: High Confidence (%d)\n\n", len(highComments)))
+		sb.WriteString("> These findings have direct tool or rule evidence and should be fixed before merge.\n\n")
 		for _, c := range highComments {
 			g.writeComment(&sb, c)
 		}
 	}
 
 	if len(refComments) > 0 {
-		sb.WriteString(fmt.Sprintf("## Reference Findings (%d)\n\n", len(refComments)))
+		sb.WriteString(fmt.Sprintf("## Detailed Findings: Reference / Suggestions (%d)\n\n", len(refComments)))
+		sb.WriteString("> These are LLM-inferred observations. Use judgment on whether to act.\n\n")
 		for _, c := range refComments {
 			g.writeComment(&sb, c)
 		}

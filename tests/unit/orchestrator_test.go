@@ -51,9 +51,9 @@ func makeRefComment(filePath, body string) *store.ReviewComment {
 
 func TestReportGenerator_EmptyComments_NoIssues(t *testing.T) {
 	gen := orchestrator.NewReportGenerator(nil)
-	report := gen.Generate(makeTask(0, 10000), nil, "Fix null ref")
+	report := gen.Generate(makeTask(0, 10000), nil, "Fix null ref", nil)
 
-	assert.Contains(t, report, "# Code Review Report")
+	assert.Contains(t, report, "# AI Code Review Report")
 	assert.Contains(t, report, "org/repo")
 	assert.Contains(t, report, "No issues found")
 	assert.Contains(t, report, "0 / 10000 cost_units")
@@ -64,13 +64,13 @@ func TestReportGenerator_HighComment_InHighSection(t *testing.T) {
 	comments := []*store.ReviewComment{
 		makeHighComment("src/user.ts", 42, "[高置信度] Null dereference."),
 	}
-	report := gen.Generate(makeTask(1200, 10000), comments, "Add feature X")
+	report := gen.Generate(makeTask(1200, 10000), comments, "Add feature X", nil)
 
-	assert.Contains(t, report, "High Confidence Findings")
+	assert.Contains(t, report, "Detailed Findings: High Confidence")
 	assert.Contains(t, report, "src/user.ts:42")
 	assert.Contains(t, report, "Null dereference")
 	assert.Contains(t, report, "1200 / 10000 cost_units")
-	assert.NotContains(t, report, "Reference Findings")
+	assert.NotContains(t, report, "Detailed Findings: Reference")
 }
 
 func TestReportGenerator_RefComment_InReferenceSection(t *testing.T) {
@@ -78,11 +78,11 @@ func TestReportGenerator_RefComment_InReferenceSection(t *testing.T) {
 	comments := []*store.ReviewComment{
 		makeRefComment("src/a.ts", "[仅供参考] Consider this edge case."),
 	}
-	report := gen.Generate(makeTask(500, 10000), comments, "My PR")
+	report := gen.Generate(makeTask(500, 10000), comments, "My PR", nil)
 
-	assert.Contains(t, report, "Reference Findings")
+	assert.Contains(t, report, "Detailed Findings: Reference")
 	assert.Contains(t, report, "Consider this edge case")
-	assert.NotContains(t, report, "High Confidence Findings")
+	assert.NotContains(t, report, "Detailed Findings: High Confidence")
 }
 
 func TestReportGenerator_BothConfidenceTypes_BothSections(t *testing.T) {
@@ -92,17 +92,17 @@ func TestReportGenerator_BothConfidenceTypes_BothSections(t *testing.T) {
 		makeRefComment("src/util.ts", "[仅供参考] Suggestion."),
 		makeHighComment("src/model.ts", 5, "[高置信度] Another bug."),
 	}
-	report := gen.Generate(makeTask(3000, 10000), comments, "Big refactor")
+	report := gen.Generate(makeTask(3000, 10000), comments, "Big refactor", nil)
 
-	assert.Contains(t, report, "High Confidence Findings(2)")
-	assert.Contains(t, report, "Reference Findings (1)")
+	assert.Contains(t, report, "Detailed Findings: High Confidence (2)")
+	assert.Contains(t, report, "Detailed Findings: Reference / Suggestions (1)")
 	assert.Contains(t, report, "src/svc.ts:10")
 	assert.Contains(t, report, "src/model.ts:5")
 }
 
 func TestReportGenerator_Header_ContainsRepoAndPR(t *testing.T) {
 	gen := orchestrator.NewReportGenerator(nil)
-	report := gen.Generate(makeTask(0, 10000), nil, "")
+	report := gen.Generate(makeTask(0, 10000), nil, "", nil)
 
 	assert.Contains(t, report, "org/repo")
 	assert.Contains(t, report, "#42")
@@ -111,7 +111,7 @@ func TestReportGenerator_Header_ContainsRepoAndPR(t *testing.T) {
 
 func TestReportGenerator_Footer_HasAgentCredit(t *testing.T) {
 	gen := orchestrator.NewReportGenerator(nil)
-	report := gen.Generate(makeTask(0, 10000), nil, "")
+	report := gen.Generate(makeTask(0, 10000), nil, "", nil)
 	assert.Contains(t, report, "AI Code Review Agent")
 }
 
@@ -122,7 +122,7 @@ func TestReportGenerator_FileLevel_Comment_NoLineNumber(t *testing.T) {
 		Body:       "[高置信度] File-level issue.",
 		Confidence: "high",
 	}
-	report := gen.Generate(makeTask(0, 10000), []*store.ReviewComment{comment}, "")
+	report := gen.Generate(makeTask(0, 10000), []*store.ReviewComment{comment}, "", nil)
 	// File-level comment should show just filename, not filename:0
 	assert.Contains(t, report, "README.md")
 	assert.False(t, strings.Contains(report, "README.md:0"), "should not show :0 line number")

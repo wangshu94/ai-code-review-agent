@@ -75,9 +75,25 @@ func main() {
 		os.Exit(1)
 	}
 
-	gw := llmgateway.NewGateway(llmgateway.DefaultConfig(
-		cfg.LLMAPIKey, cfg.LLMAPIBaseURL, cfg.LLMPrimaryModel, cfg.LLMLightweightModel,
-	))
+	// Load model registry (enables global PR analysis + multi-provider degradation).
+	var modelRegistry *config.ModelRegistry
+	var gw *llmgateway.Gateway
+	if cfg.ModelsConfigPath != "" {
+		if reg, regErr := config.LoadModelRegistry(cfg.ModelsConfigPath); regErr == nil {
+			modelRegistry = reg
+			gw = llmgateway.NewRegistryGateway(reg)
+			log.Info("loaded model registry",
+				slog.Int("providers", len(reg.Providers)),
+				slog.Int("models", len(reg.ModelChain)))
+		} else {
+			log.Warn("models.yaml load failed, falling back to legacy config", logger.Err(regErr))
+		}
+	}
+	if gw == nil {
+		gw = llmgateway.NewGateway(llmgateway.DefaultConfig(
+			cfg.LLMAPIKey, cfg.LLMAPIBaseURL, cfg.LLMPrimaryModel, cfg.LLMLightweightModel,
+		))
+	}
 
 	toolReg, err := config.LoadToolRegistry(cfg.ToolsConfigPath)
 	if err != nil {
@@ -107,13 +123,14 @@ func main() {
 	log.Info("task created", slog.String("task_id", task.ID))
 
 	worker := orchestrator.NewWorker(orchestrator.WorkerConfig{
-		DB:          db,
-		Cache:       cache,
-		ObjectStore: obj,
-		Gateway:     gw,
-		ToolReg:     toolReg,
-		RuleReg:     ruleReg,
-		AppConfig:   cfg,
+		DB:            db,
+		Cache:         cache,
+		ObjectStore:   obj,
+		Gateway:       gw,
+		ModelRegistry: modelRegistry,
+		ToolReg:       toolReg,
+		RuleReg:       ruleReg,
+		AppConfig:     cfg,
 	})
 
 	log.Info("running review pipeline...")

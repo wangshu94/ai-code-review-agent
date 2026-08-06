@@ -157,7 +157,7 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 	}
 	if len(shards) == 0 {
 		taskLog.InfoContext(ctx, "no code changes, generating empty report")
-		return w.finalizeTask(ctx, task, nil, prTitle)
+		return w.finalizeTask(ctx, task, nil, prTitle, nil)
 	}
 
 	span.SetAttributes(attribute.Int("task.shard_count", len(shards)))
@@ -182,6 +182,43 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 	if err != nil {
 		taskLog.WarnContext(ctx, "checkpoint load failed, starting from beginning", logger.Err(err))
 		resumeFrom = task.CheckpointShard + 1
+	}
+
+	//---- Global PR analysis (whole-PR pass) ----
+	// Build a map of all patches and tool summaries for the global analysis prompt.
+	var globalAnalysis *engine.GlobalAnalysis
+	if w.cfg.ModelRegistry != nil {
+		allPatches := make(map[string]string, len(shards))
+		for _, s := range shards {
+			allPatches[s.FilePath] = s.Patch
+		}
+		globalRatio := float64(task.BudgetUsed) / float64(task.BudgetLimit)
+		if task.BudgetLimit == 0 {
+			globalRatio = 0
+		}
+		if globalEndpoint, ok := w.cfg.ModelRegistry.SelectModel(globalRatio); ok {
+			globalSys, globalUser := w.ctxBuilder.BuildGlobalRequest(
+				prTitle, prDesc, allPatches, nil, globalEndpoint.MaxContextTokens)
+			globalReq := llmgateway.CompletionRequest{
+				TaskID:       task.ID,
+				ShardID:      "global",
+				SystemPrompt: globalSys,
+				UserPrompt:   globalUser,
+				MaxTokens:    3000,
+			}
+			taskLog.InfoContext(ctx, "running global PR analysis",
+				slog.String("model", globalEndpoint.Model))
+			if globalResult, err := w.promptRunner.RunWithEndpoint(ctx, globalEndpoint, globalReq); err == nil {
+				globalAnalysis = &engine.GlobalAnalysis{Raw: globalResult.Content}
+				// Consume budget for global analysis call
+				newUsed, _ := w.cfg.DB.IncrementBudgetUsed(ctx, task.ID, globalResult.CostUnits)
+				task.BudgetUsed = newUsed
+				taskLog.InfoContext(ctx, "global analysis complete",
+					slog.Int64("cost_units", globalResult.CostUnits))
+			} else {
+				taskLog.WarnContext(ctx, "global analysis failed (continuing without)", logger.Err(err))
+			}
+		}
 	}
 
 	var allComments []*store.ReviewComment
@@ -225,7 +262,7 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 		}
 	}
 
-	return w.finalizeTask(ctx, task, allComments, prTitle)
+	return w.finalizeTask(ctx, task, allComments, prTitle, globalAnalysis)
 }
 
 // processShard runs tools and LLM for one file shard.
@@ -555,11 +592,11 @@ func (w *Worker) publishInlineComment(ctx context.Context, task *store.ReviewTas
 }
 
 // finalizeTask generates and stores the report, then marks the task completed.
-func (w *Worker) finalizeTask(ctx context.Context, task *store.ReviewTask, comments []*store.ReviewComment, prTitle string) error {
+func (w *Worker) finalizeTask(ctx context.Context, task *store.ReviewTask, comments []*store.ReviewComment, prTitle string, global *engine.GlobalAnalysis) error {
 	if comments == nil {
 		comments, _ = w.cfg.DB.GetCommentsByTask(ctx, task.ID)
 	}
-	report := w.reportGen.Generate(task, comments, prTitle)
+	report := w.reportGen.Generate(task, comments, prTitle, global)
 	if err := w.traceWriter.WriteReport(ctx, task.ID, report); err != nil {
 		logger.FromContext(ctx).WarnContext(ctx, "write report failed", logger.Err(err))
 	}

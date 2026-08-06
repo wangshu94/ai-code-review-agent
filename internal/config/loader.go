@@ -205,9 +205,20 @@ func LoadModelRegistry(path string) (*ModelRegistry, error) {
 			return nil, err
 		}
 		reg.Providers[i].APIKey = expanded
+		// Also expand ${ENV_VAR} in base_url (e.g. ${LLM_API_BASE_URL})
+		if expandedURL, urlErr := expandEnvVarOptional(p.BaseURL); urlErr == nil {
+			reg.Providers[i].BaseURL = expandedURL
+		}
 	}
 
 	// Validate model chain.
+	// Expand ${ENV_VAR} in model names (e.g. ${LLM_PRIMARY_MODEL})
+	for i := range reg.ModelChain {
+		if expanded, err := expandEnvVarOptional(reg.ModelChain[i].Model); err == nil {
+			reg.ModelChain[i].Model = expanded
+		}
+	}
+
 	qualityRanks := make(map[int]string)
 	hasThresholdZero := false
 	for i, e := range reg.ModelChain {
@@ -269,6 +280,7 @@ func LoadModelRegistry(path string) (*ModelRegistry, error) {
 }
 
 // expandEnvVar expands ${ENV_VAR} syntax. Returns error if the env var is not set.
+// Use this for required fields (e.g. api_key).
 func expandEnvVar(value, providerID string) (string, error) {
 	if !strings.HasPrefix(value, "${") || !strings.HasSuffix(value, "}") {
 		return value, nil
@@ -277,6 +289,20 @@ func expandEnvVar(value, providerID string) (string, error) {
 	resolved := os.Getenv(varName)
 	if resolved == "" {
 		return "", fmt.Errorf("config: provider %q api_key env var %q is not set", providerID, varName)
+	}
+	return resolved, nil
+}
+
+// expandEnvVarOptional expands ${ENV_VAR} syntax. If the env var is not set,
+// returns the original value unchanged (no error). Use for optional fields like base_url, model.
+func expandEnvVarOptional(value string) (string, error) {
+	if !strings.HasPrefix(value, "${") || !strings.HasSuffix(value, "}") {
+		return value, nil
+	}
+	varName := value[2 : len(value)-1]
+	resolved := os.Getenv(varName)
+	if resolved == "" {
+		return value, nil // leave as-is, no error
 	}
 	return resolved, nil
 }
