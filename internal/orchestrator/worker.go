@@ -23,13 +23,14 @@ import (
 
 // WorkerConfig holds all dependencies for the Worker.
 type WorkerConfig struct {
-	DB*store.DB
-	Cache       *store.Cache
-	ObjectStore *store.ObjectStore
-	Gateway     *llmgateway.Gateway
-	ToolReg     *config.ToolRegistry
-	RuleReg     *config.RuleRegistry
-	AppConfig   *config.Config
+	DB            *store.DB
+	Cache         *store.Cache
+	ObjectStore   *store.ObjectStore
+	Gateway       *llmgateway.Gateway
+	ModelRegistry *config.ModelRegistry // nil = legacy single-provider mode
+	ToolReg       *config.ToolRegistry
+	RuleReg       *config.RuleRegistry
+	AppConfig     *config.Config
 }
 
 // Worker processes review tasks from the Redis queue.
@@ -49,6 +50,7 @@ type Worker struct {
 
 // NewWorker creates a fully-wired Worker.
 func NewWorker(cfg WorkerConfig) *Worker {
+	budget := NewBudgetGuardWithRegistry(cfg.DB, cfg.Gateway, cfg.AppConfig, cfg.ModelRegistry)
 	return &Worker{
 		cfg:           cfg,
 		sandboxRunner: sandbox.NewRunner("/tmp/workspace"),
@@ -57,7 +59,7 @@ func NewWorker(cfg WorkerConfig) *Worker {
 		promptRunner:  engine.NewPromptRunner(cfg.Gateway),
 		traceWriter:   trace.NewWriter(cfg.ObjectStore),
 		reportGen:     NewReportGenerator(cfg.ObjectStore),
-		budget:        NewBudgetGuard(cfg.DB, cfg.Gateway, cfg.AppConfig),
+		budget:        budget,
 		checkpoint:    NewCheckpointManager(cfg.DB, cfg.Cache),
 		idempotency:   NewIdempotencyManager(cfg.DB, cfg.Cache),
 		log:           logger.Default.With(slog.String("component", "worker")),
@@ -316,31 +318,70 @@ func (w *Worker) processShard(
 	}
 
 	// LLM review (if budget allows and patch is non-empty).
+	// Registry-based path: SelectModel + EnsureAffordable
+	// Legacy path (no registry): fall back to Tier-based approach
 	var llmCallID string
-	tier := w.budget.Tier(ctx, task)
-	if tier != llmgateway.TierStop && shard.Patch != "" {
+	var llmSkip bool
+	var activeEndpoint config.ModelEndpoint
+	if w.cfg.ModelRegistry != nil {
+		ratio := float64(task.BudgetUsed) / float64(task.BudgetLimit)
+		if task.BudgetLimit == 0 {
+			ratio = 0
+		}
+		endpoint, ok := w.cfg.ModelRegistry.SelectModel(ratio)
+		if !ok {
+			llmSkip = true
+			_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "completed", "completed", "budget_exceeded")
+			shardLog.InfoContext(ctx, "LLM skipped: budget exceeded (registry)")
+		} else {
+			affordable, ok2 := w.budget.EnsureAffordable(task, endpoint, "")
+			if !ok2 {
+				llmSkip = true
+				_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "completed", "completed", "budget_exceeded")
+				shardLog.InfoContext(ctx, "LLM skipped: EnsureAffordable found no affordable model")
+			} else {
+				activeEndpoint = affordable
+			}
+		}
+	} else {
+		tier := w.budget.Tier(ctx, task)
+		if tier == llmgateway.TierStop {
+			llmSkip = true
+			_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "completed", "completed", "budget_exceeded")
+			shardLog.InfoContext(ctx, "LLM skipped: budget exceeded (legacy tier)")
+		}
+	}
+	if !llmSkip && shard.Patch != "" {
 		llmStart := time.Now()
 		traceID := fmt.Sprintf("trace-%s", dbShard.ID)
-		systemP, userP := w.ctxBuilder.BuildRequest(prTitle, prDesc, shard.FilePath, shard.Patch, toolResults, traceID,300)
+		maxCtxTokens := 300
+		if activeEndpoint.MaxContextTokens > 0 {
+			maxCtxTokens = activeEndpoint.MaxContextTokens
+		}
+		systemP, userP := w.ctxBuilder.BuildRequest(prTitle, prDesc, shard.FilePath, shard.Patch, toolResults, traceID, maxCtxTokens)
 		req := llmgateway.CompletionRequest{
 			TaskID:       task.ID,
 			ShardID:      dbShard.ID,
 			SystemPrompt: systemP,
 			UserPrompt:   userP,
 			MaxTokens:    2000,
-			BudgetCtx: llmgateway.BudgetContext{
-				TaskID:      task.ID,
-				BudgetLimit: task.BudgetLimit,
-				BudgetUsed:  task.BudgetUsed,
-				Tier:        tier,
-			},
 		}
-
+		if activeEndpoint.Model != "" {
+			// Re-run EnsureAffordable with actual prompt for better estimate
+			affordable, ok := w.budget.EnsureAffordable(task, activeEndpoint, userP)
+			if !ok {
+				llmSkip = true
+				_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "completed", "completed", "budget_exceeded")
+				shardLog.InfoContext(ctx, "LLM skipped: EnsureAffordable (post-prompt) found no affordable model")
+			} else {
+				activeEndpoint = affordable
+			}
+		}
 		// Child span for LLM call.
 		_, llmSpan := tr.Start(ctx, "review.llm_call")
 		llmSpan.SetAttributes(
 			attribute.String("shard.id", dbShard.ID),
-			attribute.String("budget.tier", fmt.Sprintf("%d", int(tier))),
+			attribute.String("endpoint.model", activeEndpoint.Model),
 		)
 
 		now := time.Now()
@@ -350,7 +391,17 @@ func (w *Worker) processShard(
 
 		_ = w.traceWriter.WritePrompt(ctx, task.ID, lc.ID, userP)
 
-		runResult, runErr := w.promptRunner.Run(ctx, req)
+		var runResult *engine.RunResult
+		var runErr error
+		if activeEndpoint.Model != "" && !llmSkip {
+			// Registry-based path: use the selected endpoint
+			runResult, runErr = w.promptRunner.RunWithEndpoint(ctx, activeEndpoint, req)
+		} else if !llmSkip {
+			// Legacy single-provider path
+			runResult, runErr = w.promptRunner.Run(ctx, req)
+		} else {
+			runErr = llmgateway.ErrBudgetExceeded
+		}
 		fin := time.Now()
 		lc.FinishedAt = &fin
 		Metrics.LLMCallDuration.Observe(time.Since(llmStart).Seconds())

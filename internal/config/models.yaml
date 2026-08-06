@@ -1,0 +1,110 @@
+version: "1.0"
+
+# LLM Provider list. Each provider has its own endpoint and API key.
+# api_key supports ${ENV_VAR} syntax — the variable is expanded at load time.
+# If the environment variable is not set, LoadModelRegistry() will fail-fast on startup.
+providers:
+  - id: openai
+    name: "OpenAI"
+    base_url: "https://api.openai.com/v1"
+    api_key: "${OPENAI_API_KEY}"
+
+  - id: anthropic
+    name: "Anthropic (OpenAI-compatible proxy)"
+    base_url: "https://api.anthropic-proxy.example.com/v1"
+    api_key: "${ANTHROPIC_API_KEY}"
+
+  - id: aliyun
+    name: "Aliyun DashScope"
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_key: "${ALIYUN_API_KEY}"
+
+  - id: zhipuai
+    name: "ZhipuAI"
+    base_url: "https://open.bigmodel.cn/api/paas/v4"
+    api_key: "${ZHIPUAI_API_KEY}"
+
+  - id: haihub
+    name: "HaiHub"
+    base_url: "https://api.model.haihub.cn/v1"
+    api_key: "${HAIHUB_API_KEY}"
+
+# Model degradation chain.
+#
+# quality_rank: lower number = higher quality (more expensive).
+#SelectModel picks the LARGEST quality_rank in the unlocked candidate set,
+#   i.e., "the cheapest model we can afford right now."
+#
+# budget_threshold (unlock threshold): this model enters the candidate set when
+#   ratio = budget_used/budget_limit >= budget_threshold.
+#   Cheap models have a higher threshold (unlocked late);
+#   expensive models have threshold=0.0 (always in the candidate set).
+#
+#   Example (ratio=0.72): threshold=0.00✓0.50✓ 0.70✓ 0.85✗ → pick quality_rank=3(qwen-plus)
+#
+# max_context_tokens: maximum INPUT tokens this model accepts. Used byContextBuilder
+#   to compress prompts — NOT the same as the API's max_tokens (which caps output).
+#
+# Degradation strategy: conservative — the moment ratio crosses a threshold the NEXT
+#   shard will use the cheaper model. To delay degradation, raise the threshold values.
+model_chain:
+  - id: gpt-4.1
+    provider: openai
+    model: "gpt-4.1"
+    quality_rank: 1# highest quality
+    budget_threshold: 0.0     # always in candidate set
+    input_rate: 120# cost_units per 1k input tokens  (~0.12 RMB/1k)
+    output_rate: 480          # cost_units per 1k output tokens (~0.48 RMB/1k)
+    max_context_tokens: 8192  # max INPUT tokens (for prompt truncation)
+    enabled: true
+
+  - id: claude-3-5-sonnet
+    provider: anthropic
+    model: "claude-3-5-sonnet-20241022"
+    quality_rank: 2
+    budget_threshold: 0.50# unlocked when >50% budget consumed
+    input_rate: 90
+    output_rate: 360
+    max_context_tokens: 8192
+    enabled: true
+
+  - id: qwen-plus
+    provider: aliyun
+    model: "qwen-plus"
+    quality_rank: 3
+    budget_threshold: 0.70
+    input_rate: 40
+    output_rate: 120
+    max_context_tokens: 6000
+    enabled: true
+
+  - id: glm-4-flash
+    provider: zhipuai
+    model: "glm-4-flash"
+    quality_rank: 4
+    budget_threshold: 0.85
+    input_rate: 10
+    output_rate: 30
+    max_context_tokens: 4096
+    enabled: true
+
+  - id: glm-5.1-fp8
+    provider: haihub
+    model: "GLM-5.1-FP8"
+    quality_rank: 5           # lowest quality, lowest cost
+    budget_threshold: 0.95# only unlocked when <5% budget remains
+    input_rate: 5
+    output_rate: 15
+    max_context_tokens: 4096
+    enabled: true
+
+  # When ratio >= stop_threshold (1.00by default), SelectModel returns false.
+  # The worker then skips LLM for that shard and uses only deterministic tool results.
+
+# Global budget configuration.
+# Priority: environment variable > YAML value.
+#   DEFAULT_BUDGET_LIMIT env var overrides budget.default_limit
+#   BUDGET_STOP_THRESHOLD env var overrides budget.stop_threshold
+budget:
+  default_limit: 10000  # cost_units per ReviewTask (= 10RMB at 1 RMB = 1000 cost_units)
+  stop_threshold: 1.00  # ratio >=1.00 → stop all LLM calls

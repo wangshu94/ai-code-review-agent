@@ -3,30 +3,32 @@ package config
 import (
 	"fmt"
 	"os"
+	"sort"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-// ToolConfig represents one registered tool from tools.yaml.
+// -------- Tool / Rule registry (existing) --------
+
 type ToolConfig struct {
-	Name           string   `yaml:"name"`
+	Name string   `yaml:"name"`
 	Description    string   `yaml:"description"`
 	Command        string   `yaml:"command"`
 	Args           []string `yaml:"args"`
 	TimeoutSeconds int      `yaml:"timeout_seconds"`
 	Sandbox        bool     `yaml:"sandbox"`
-	OutputFormat   string   `yaml:"output_format"` // "json" or "text"
+	OutputFormat   string   `yaml:"output_format"`
 	Enabled        bool     `yaml:"enabled"`
-	Languages      []string `yaml:"languages"` // empty = all languages
+	Languages      []string `yaml:"languages"`
 }
 
-// ToolRegistry holds all loaded tool configurations.
 type ToolRegistry struct {
-	Version string       `yaml:"version"`
+	Version string `yaml:"version"`
 	Tools   []ToolConfig `yaml:"tools"`
 }
 
-// RuleWhen is the trigger condition for a confidence rule.
 type RuleWhen struct {
 	Tool string `yaml:"tool"`
 	Status   string `yaml:"status"`
@@ -34,13 +36,11 @@ type RuleWhen struct {
 	Contains string `yaml:"contains"`
 }
 
-// RuleOutput defines what to emit when a rule matches.
 type RuleOutput struct {
-	Confidence string `yaml:"confidence"` // "high" or "reference"
+	Confidence string `yaml:"confidence"`
 	Template   string `yaml:"template"`
 }
 
-// RuleConfig represents one confidence rule from rules.yaml.
 type RuleConfig struct {
 	ID          string     `yaml:"id"`
 	Description string     `yaml:"description"`
@@ -48,13 +48,107 @@ type RuleConfig struct {
 	Output      RuleOutput `yaml:"output"`
 }
 
-// RuleRegistry holds all loaded rule configurations.
 type RuleRegistry struct {
 	Version string       `yaml:"version"`
 	Rules   []RuleConfig `yaml:"rules"`
 }
 
-// LoadToolRegistry parses tools.yaml from the given path.
+// -------- Multi-provider LLM registry --------
+
+// ProviderConfig represents a single LLM provider connection.
+type ProviderConfig struct {
+	ID      string `yaml:"id"`
+	Name    string `yaml:"name"`
+	BaseURL string `yaml:"base_url"`
+	APIKey  string `yaml:"api_key"` // ${ENV_VAR} expanded at load time; missing -> fail-fast
+}
+
+// ModelEntry is one node in the model degradation chain.
+type ModelEntry struct {
+	ID               string  `yaml:"id"`
+	ProviderID       string  `yaml:"provider"`
+	Model            string  `yaml:"model"`
+	QualityRank      int     `yaml:"quality_rank"`
+	BudgetThreshold  float64 `yaml:"budget_threshold"`
+	InputRate        int64   `yaml:"input_rate"`
+	OutputRate       int64   `yaml:"output_rate"`
+	MaxContextTokens int     `yaml:"max_context_tokens"`
+	Enabled          bool    `yaml:"enabled"`
+}
+
+// BudgetConfig holds global budget defaults.
+type BudgetConfig struct {
+	DefaultLimit  int64   `yaml:"default_limit"`
+	StopThreshold float64 `yaml:"stop_threshold"`
+}
+
+// ModelRegistry is the complete runtime registry loaded from models.yaml.
+type ModelRegistry struct {
+	Version    string           `yaml:"version"`
+	Providers  []ProviderConfig `yaml:"providers"`
+	ModelChain []ModelEntry     `yaml:"model_chain"`
+	Budget     BudgetConfig     `yaml:"budget"`
+
+	providerIndex map[string]ProviderConfig
+}
+
+// ProviderByID returns a provider config by its id (O(1)).
+func (r *ModelRegistry) ProviderByID(id string) (ProviderConfig, bool) {
+	p, ok := r.providerIndex[id]
+	return p, ok
+}
+
+// ModelEndpoint is the runtime output of SelectModel.
+type ModelEndpoint struct {
+	ModelID          string
+	Model            string
+	Provider         ProviderConfig
+	InputRate        int64
+	OutputRate       int64
+	MaxContextTokens int
+}
+
+// SelectModel selects the cheapest unlocked model for the current budget ratio.
+// Conservative strategy: once ratio crosses a threshold the cheaper model is used for all subsequent shards.
+// Algorithm:
+//1. ratio >= stop_threshold -> (_, false)
+//  2. candidate set = {e | e.Enabled && ratio >= e.BudgetThreshold}
+//  3. return entry with highest QualityRank in candidate set (= cheapest available)
+//  4. empty candidate set -> (_, false) — config error, no silent fallback
+func (r *ModelRegistry) SelectModel(ratio float64) (ModelEndpoint, bool) {
+	if ratio >= r.Budget.StopThreshold {
+		return ModelEndpoint{}, false
+	}
+
+	var best *ModelEntry
+	for i := range r.ModelChain {
+		e := &r.ModelChain[i]
+		if !e.Enabled {
+			continue
+		}
+		if ratio >= e.BudgetThreshold {
+			if best == nil || e.QualityRank > best.QualityRank {
+				best = e
+			}
+		}
+	}
+	if best == nil {
+		return ModelEndpoint{}, false
+	}
+
+	provider := r.providerIndex[best.ProviderID]
+	return ModelEndpoint{
+		ModelID:          best.ID,
+		Model:            best.Model,
+		Provider:         provider,
+		InputRate:        best.InputRate,
+		OutputRate:       best.OutputRate,
+		MaxContextTokens: best.MaxContextTokens,
+	}, true
+}
+
+// -------- Loaders --------
+
 func LoadToolRegistry(path string) (*ToolRegistry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -72,7 +166,6 @@ func LoadToolRegistry(path string) (*ToolRegistry, error) {
 	return &reg, nil
 }
 
-// LoadRuleRegistry parses rules.yaml from the given path.
 func LoadRuleRegistry(path string) (*RuleRegistry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -85,8 +178,110 @@ func LoadRuleRegistry(path string) (*RuleRegistry, error) {
 	return &reg, nil
 }
 
+// LoadModelRegistry parses models.yaml, expands ${ENV_VAR}, applies env overrides,
+// validates, sorts by quality_rank, and builds the provider index.
+func LoadModelRegistry(path string) (*ModelRegistry, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read models config %s: %w", path, err)
+	}
+	var reg ModelRegistry
+	if err := yaml.Unmarshal(data, &reg); err != nil {
+		return nil, fmt.Errorf("parse models config: %w", err)
+	}
+
+	// Validate providers and expand api_key env vars.
+	providerIDs := make(map[string]bool)
+	for i, p := range reg.Providers {
+		if p.ID == "" {
+			return nil, fmt.Errorf("provider[%d]: id is required", i)
+		}
+		if providerIDs[p.ID] {
+			return nil, fmt.Errorf("provider %q: duplicate id", p.ID)
+		}
+		providerIDs[p.ID] = true
+		expanded, err := expandEnvVar(p.APIKey, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		reg.Providers[i].APIKey = expanded
+	}
+
+	// Validate model chain.
+	qualityRanks := make(map[int]string)
+	hasThresholdZero := false
+	for i, e := range reg.ModelChain {
+		if e.ID == "" {
+			return nil, fmt.Errorf("model_chain[%d]: id is required", i)
+		}
+		if !providerIDs[e.ProviderID] {
+			return nil, fmt.Errorf("model %q: provider %q not found", e.ID, e.ProviderID)
+		}
+		if e.BudgetThreshold < 0 || e.BudgetThreshold >= 1.0 {
+			return nil, fmt.Errorf("model %q: budget_threshold %v must be in [0.0, 1.0)", e.ID, e.BudgetThreshold)
+		}
+		if prev, dup := qualityRanks[e.QualityRank]; dup {
+			return nil, fmt.Errorf("model %q: duplicate quality_rank %d (already used by %q)", e.ID, e.QualityRank, prev)
+		}
+		qualityRanks[e.QualityRank] = e.ID
+		if e.Enabled && e.BudgetThreshold == 0.0 {
+			hasThresholdZero = true
+		}
+	}
+	if !hasThresholdZero {
+		return nil, fmt.Errorf("models config: at least one model_chain entry must have budget_threshold=0.0 and enabled=true")
+	}
+
+	// Apply environment variable overrides for budget.
+	if v := os.Getenv("DEFAULT_BUDGET_LIMIT"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("DEFAULT_BUDGET_LIMIT %q: %w", v, err)
+		}
+		reg.Budget.DefaultLimit = n
+	}
+	if v := os.Getenv("BUDGET_STOP_THRESHOLD"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return nil, fmt.Errorf("BUDGET_STOP_THRESHOLD %q: %w", v, err)
+		}
+		reg.Budget.StopThreshold = f
+	}
+	if reg.Budget.StopThreshold == 0 {
+		reg.Budget.StopThreshold = 1.00
+	}
+	if reg.Budget.DefaultLimit == 0 {
+		reg.Budget.DefaultLimit = 10000
+	}
+
+	// Sort model chain by quality_rank ascending.
+	sort.Slice(reg.ModelChain, func(i, j int) bool {
+		return reg.ModelChain[i].QualityRank < reg.ModelChain[j].QualityRank
+	})
+
+	// Build provider index for O(1) lookup.
+	reg.providerIndex = make(map[string]ProviderConfig, len(reg.Providers))
+	for _, p := range reg.Providers {
+		reg.providerIndex[p.ID] = p
+	}
+
+	return &reg, nil
+}
+
+// expandEnvVar expands ${ENV_VAR} syntax. Returns error if the env var is not set.
+func expandEnvVar(value, providerID string) (string, error) {
+	if !strings.HasPrefix(value, "${") || !strings.HasSuffix(value, "}") {
+		return value, nil
+	}
+	varName := value[2 : len(value)-1]
+	resolved := os.Getenv(varName)
+	if resolved == "" {
+		return "", fmt.Errorf("config: provider %q api_key env var %q is not set", providerID, varName)
+	}
+	return resolved, nil
+}
+
 // EnabledToolsForLanguage returns tools enabled for the given file language extension.
-// If a tool has an empty languages list it applies to all files.
 func (r *ToolRegistry) EnabledToolsForLanguage(lang string) []ToolConfig {
 	var out []ToolConfig
 	for _, t := range r.Tools {

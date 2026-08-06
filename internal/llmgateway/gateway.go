@@ -8,34 +8,43 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/codereview/agent/internal/config"
 )
 
-// BudgetTier represents the current budget consumption tier for a task.
+//-------- Legacy types kept for backward compatibility --------
+// These are still used by the old code path (env-var single-provider mode).
+// They will be removed once all callers are migrated to the registry-based path.
+
 type BudgetTier int
 
 const (
-	TierNormal BudgetTier = iota // 0–60%
-	TierCompress// 60–80%: compress context
-	TierDegrade                    // 80–100%: use lightweight model
-	TierStop                       // >100%: no LLM calls
+	TierNormal BudgetTier = iota
+	TierCompress
+	TierDegrade
+	TierStop
 )
 
-// BudgetContext carries budget state into a completion request.
 type BudgetContext struct {
-	TaskID       string
-	BudgetLimit  int64
-	BudgetUsed   int64
-	Tier         BudgetTier
+	TaskID      string
+	BudgetLimit int64
+	BudgetUsed  int64
+	Tier        BudgetTier
 }
 
+var ErrBudgetExceeded = fmt.Errorf("llm call skipped: budget exceeded")
+
+// -------- Shared types --------
+
 // CompletionRequest is the input to a single LLM call.
+// In the new registry-based path, BudgetCtx is not used (caller passes ModelEndpoint).
 type CompletionRequest struct {
 	TaskID       string
 	ShardID      string
 	SystemPrompt string
 	UserPrompt   string
 	MaxTokens    int
-	BudgetCtx    BudgetContext
+	BudgetCtx    BudgetContext // legacy field; ignored in registry-based Complete
 }
 
 // CompletionResponse is the output from a single LLM call.
@@ -47,24 +56,24 @@ type CompletionResponse struct {
 	CostUnits    int64
 }
 
-// ModelRates holds cost_units per 1k tokens for a model.
+// ModelRates holds cost_units per 1k tokens (legacy).
 type ModelRates struct {
-	InputRate  int64 // cost_units per 1k input tokens
-	OutputRate int64 // cost_units per 1k output tokens
+	InputRate  int64
+	OutputRate int64
 }
 
-// Config holds LLM gateway configuration.
+// -------- Legacy single-provider Gateway config --------
+
 type Config struct {
-	APIKey            string
-	BaseURL           string
-	PrimaryModel      string
-	LightweightModel  string
-	PrimaryRates      ModelRates
-	LightweightRates  ModelRates
-	HTTPTimeout       time.Duration
+	APIKey           string
+	BaseURL          string
+	PrimaryModel     string
+	LightweightModel string
+	PrimaryRates     ModelRates
+	LightweightRates ModelRates
+	HTTPTimeout      time.Duration
 }
 
-// DefaultConfig returns sensible defaults matching the design document.
 func DefaultConfig(apiKey, baseURL, primaryModel, lightweightModel string) Config {
 	return Config{
 		APIKey:           apiKey,
@@ -77,13 +86,22 @@ func DefaultConfig(apiKey, baseURL, primaryModel, lightweightModel string) Confi
 	}
 }
 
-// Gateway is the LLM abstraction layer.
+// -------- Gateway (multi-provider) --------
+
+// Gateway is the LLM communication layer.
+// It supports both the new registry-based path (Complete with ModelEndpoint)
+// and the legacy single-provider path (Complete with BudgetTier in BudgetCtx).
 type Gateway struct {
+	// Legacy single-provider fields
 	cfg Config
 	client *http.Client
+
+	// Registry-based multi-provider fields
+	registry *config.ModelRegistry
+	clients  map[string]*http.Client // key = provider ID
 }
 
-// NewGateway creates a Gateway with the given configuration.
+// NewGateway creates a Gateway using the legacy single-provider config.
 func NewGateway(cfg Config) *Gateway {
 	return &Gateway{
 		cfg:    cfg,
@@ -91,7 +109,21 @@ func NewGateway(cfg Config) *Gateway {
 	}
 }
 
-// openAIRequest matches the OpenAI-compatible chat completions request shape.
+// NewRegistryGateway creates a Gateway backed by a ModelRegistry.
+// Each provider in the registry gets its own http.Client.
+func NewRegistryGateway(registry *config.ModelRegistry) *Gateway {
+	clients := make(map[string]*http.Client, len(registry.Providers))
+	for _, p := range registry.Providers {
+		clients[p.ID] = &http.Client{Timeout: 120 * time.Second}
+	}
+	return &Gateway{
+		registry: registry,
+		clients:  clients,
+	}
+}
+
+// -------- OpenAI-compatible wire types --------
+
 type openAIRequest struct {
 	Model     string          `json:"model"`
 	Messages  []openAIMessage `json:"messages"`
@@ -108,33 +140,87 @@ type openAIResponse struct {
 		Message openAIMessage `json:"message"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
+		PromptTokens int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 	} `json:"usage"`
 	Model string `json:"model"`
 }
 
-// ErrBudgetExceeded is returned when the budget tier is Stop.
-var ErrBudgetExceeded = fmt.Errorf("llm call skipped: budget exceeded")
+// -------- Registry-based Complete--------
 
-// Complete executes a single LLM completion, respecting budget tier.
+// CompleteWithEndpoint executes a single LLM call using the supplied ModelEndpoint.
+// This is the preferred path when using the multi-provider registry.
+func (g *Gateway) CompleteWithEndpoint(ctx context.Context, endpoint config.ModelEndpoint, req CompletionRequest) (*CompletionResponse, error) {
+	client, ok := g.clients[endpoint.Provider.ID]
+	if !ok {
+		// Fall back to a plain client if the endpoint was constructed outside the registry.
+		client = &http.Client{Timeout: 120 * time.Second}
+	}
+
+	maxTokens := req.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = 2000
+	}
+
+	payload := openAIRequest{
+		Model: endpoint.Model,
+		Messages: []openAIMessage{
+			{Role: "system", Content: req.SystemPrompt},
+			{Role: "user", Content: req.UserPrompt},
+		},
+		MaxTokens: maxTokens,
+	}
+
+	respBody, err := doRequest(ctx, client, endpoint.Provider.BaseURL, endpoint.Provider.APIKey, payload)
+	if err != nil {
+		return nil, err
+	}
+
+	var oaiResp openAIResponse
+	if err := json.Unmarshal(respBody, &oaiResp); err != nil {
+		return nil, fmt.Errorf("unmarshal response: %w", err)
+	}
+
+	content := ""
+	if len(oaiResp.Choices) > 0 {
+		content = oaiResp.Choices[0].Message.Content
+	}
+
+	inputTokens := oaiResp.Usage.PromptTokens
+	outputTokens := oaiResp.Usage.CompletionTokens
+	costUnits := computeCost(int64(inputTokens), int64(outputTokens), endpoint.InputRate, endpoint.OutputRate)
+
+	return &CompletionResponse{
+		Content:      content,
+		Model:        endpoint.Model,
+		InputTokens:  inputTokens,
+		OutputTokens: outputTokens,
+		CostUnits:    costUnits,
+	}, nil
+}
+
+// -------- Legacy single-provider Complete --------
+
+// Complete executes a single LLM call using the legacy Config-based approach.
+// Kept for backward compatibility; new code should use CompleteWithEndpoint.
 func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*CompletionResponse, error) {
 	if req.BudgetCtx.Tier == TierStop {
 		return nil, ErrBudgetExceeded
 	}
 
 	model := g.cfg.PrimaryModel
-	rates := g.cfg.PrimaryRates
+	inputRate := g.cfg.PrimaryRates.InputRate
+	outputRate := g.cfg.PrimaryRates.OutputRate
 	if req.BudgetCtx.Tier == TierDegrade {
 		model = g.cfg.LightweightModel
-		rates = g.cfg.LightweightRates
+		inputRate = g.cfg.LightweightRates.InputRate
+		outputRate = g.cfg.LightweightRates.OutputRate
 	}
 
 	userPrompt := req.UserPrompt
 	if req.BudgetCtx.Tier == TierCompress {
-		// Compress by keeping60% of the user prompt
 		maxLen := int(float64(len(userPrompt)) * 0.6)
-		if maxLen< len(userPrompt) {
+		if maxLen < len(userPrompt) {
 			userPrompt = userPrompt[:maxLen] + "\n[context compressed due to budget]"
 		}
 	}
@@ -153,31 +239,9 @@ func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*Complet
 		MaxTokens: maxTokens,
 	}
 
-	body, err := json.Marshal(payload)
+	respBody, err := doRequest(ctx, g.client, g.cfg.BaseURL, g.cfg.APIKey, payload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		g.cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("create http request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+g.cfg.APIKey)
-
-	resp, err := g.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("http do: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("llm api error %d: %s", resp.StatusCode, string(respBody))
+		return nil, err
 	}
 
 	var oaiResp openAIResponse
@@ -192,7 +256,7 @@ func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*Complet
 
 	inputTokens := oaiResp.Usage.PromptTokens
 	outputTokens := oaiResp.Usage.CompletionTokens
-	costUnits := computeCost(int64(inputTokens), int64(outputTokens), rates)
+	costUnits := computeCost(int64(inputTokens), int64(outputTokens), inputRate, outputRate)
 
 	return &CompletionResponse{
 		Content:      content,
@@ -203,15 +267,50 @@ func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*Complet
 	}, nil
 }
 
-// EstimateCost returns an estimated cost_units for a call with given token counts and tier.
+// EstimateCost returns an estimated cost_units for a call with given token counts.
 func (g *Gateway) EstimateCost(inputTokens, outputTokens int64, tier BudgetTier) int64 {
-	rates := g.cfg.PrimaryRates
+	inputRate := g.cfg.PrimaryRates.InputRate
+	outputRate := g.cfg.PrimaryRates.OutputRate
 	if tier == TierDegrade {
-		rates = g.cfg.LightweightRates
+		inputRate = g.cfg.LightweightRates.InputRate
+		outputRate = g.cfg.LightweightRates.OutputRate
 	}
-	return computeCost(inputTokens, outputTokens, rates)
+	return computeCost(inputTokens, outputTokens, inputRate, outputRate)
 }
 
-func computeCost(inputTokens, outputTokens int64, rates ModelRates) int64 {
-	return (inputTokens*rates.InputRate)/1000 + (outputTokens*rates.OutputRate)/1000
+// -------- Helpers --------
+
+// doRequest performs an OpenAI-compatible POST to baseURL/chat/completions.
+func doRequest(ctx context.Context, client *http.Client, baseURL, apiKey string, payload openAIRequest) ([]byte, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		baseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create http request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http do: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("llm api error %d: %s", resp.StatusCode, string(respBody))
+	}
+	return respBody, nil
+}
+
+func computeCost(inputTokens, outputTokens, inputRate, outputRate int64) int64 {
+	return (inputTokens*inputRate)/1000 + (outputTokens*outputRate)/1000
 }

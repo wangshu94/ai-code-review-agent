@@ -44,8 +44,9 @@ type Config struct {
 	ShardDelaySeconds int // dev mode: artificial delay between shards
 
 	// Paths
-	ToolsConfigPath string
-	RulesConfigPath string
+	ToolsConfigPath  string
+	RulesConfigPath  string
+	ModelsConfigPath string // path to models.yaml; if set, LLM_API_KEY env var is not required
 
 	// Server
 	APIPort string
@@ -78,6 +79,7 @@ func Load() (*Config, error) {
 		ShardDelaySeconds:       getEnvInt("DEV_SHARD_DELAY_SECONDS", 0),
 		ToolsConfigPath:         getEnv("TOOLS_CONFIG_PATH", "internal/config/tools.yaml"),
 		RulesConfigPath:         getEnv("RULES_CONFIG_PATH", "internal/config/rules.yaml"),
+		ModelsConfigPath:        getEnv("MODELS_CONFIG_PATH", "internal/config/models.yaml"),
 		APIPort:                 getEnv("API_PORT", "8080"),
 	}
 
@@ -88,8 +90,16 @@ func Load() (*Config, error) {
 	if c.RedisURL == "" {
 		errs = append(errs, "REDIS_URL is required")
 	}
-	if c.LLMAPIKey == "" {
-		errs = append(errs, "LLM_API_KEY is required")
+	// LLM_API_KEY is only required when not using models.yaml (legacy single-provider mode).
+	// When ModelsConfigPath is set, api_key is resolved per-provider inside LoadModelRegistry.
+	modelsFileExists := false
+	if c.ModelsConfigPath != "" {
+		if _, err := os.Stat(c.ModelsConfigPath); err == nil {
+			modelsFileExists = true
+		}
+	}
+	if !modelsFileExists && c.LLMAPIKey == "" {
+		errs = append(errs, "LLM_API_KEY is required (or configure models.yaml)")
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("config errors: %v", errs)
