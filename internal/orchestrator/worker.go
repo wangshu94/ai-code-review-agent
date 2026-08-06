@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -360,6 +362,11 @@ func (w *Worker) processShard(
 	var llmCallID string
 	var llmSkip bool
 	var activeEndpoint config.ModelEndpoint
+	// Variables for inline trace block (populated if INLINE_TRACE=true)
+	var llmRawResponse string
+	var llmInputTokens, llmOutputTokens int
+	var llmCostUnits int64
+	var userP string // last prompt sent to LLM, kept for trace block
 	if w.cfg.ModelRegistry != nil {
 		ratio := float64(task.BudgetUsed) / float64(task.BudgetLimit)
 		if task.BudgetLimit == 0 {
@@ -395,7 +402,8 @@ func (w *Worker) processShard(
 		if activeEndpoint.MaxContextTokens > 0 {
 			maxCtxTokens = activeEndpoint.MaxContextTokens
 		}
-		systemP, userP := w.ctxBuilder.BuildRequest(prTitle, prDesc, shard.FilePath, shard.Patch, toolResults, traceID, maxCtxTokens)
+		var systemP string
+		systemP, userP = w.ctxBuilder.BuildRequest(prTitle, prDesc, shard.FilePath, shard.Patch, toolResults, traceID, maxCtxTokens)
 		req := llmgateway.CompletionRequest{
 			TaskID:       task.ID,
 			ShardID:      dbShard.ID,
@@ -468,6 +476,11 @@ func (w *Worker) processShard(
 			newUsed, _ := w.cfg.DB.IncrementBudgetUsed(ctx, task.ID, runResult.CostUnits)
 			task.BudgetUsed = newUsed
 
+			// Capture for inline trace block
+			llmRawResponse = runResult.Content
+			llmInputTokens = runResult.InputTokens
+			llmOutputTokens = runResult.OutputTokens
+			llmCostUnits = runResult.CostUnits
 			llmComments := w.scorer.ScoreLLMResponse(task.ID, runResult.Content, shard.FilePath, fmt.Sprintf("trace-%s", dbShard.ID))
 			scored = append(scored, llmComments...)
 
@@ -487,16 +500,36 @@ func (w *Worker) processShard(
 		_ = w.cfg.DB.CreateLLMCall(ctx, lc)
 	}
 
+	// Build inline trace block if INLINE_TRACE env var is set.
+	// Only appended to high-confidence comments when publishing inline.
+	var inlineTraceBlock string
+	if os.Getenv("INLINE_TRACE") == "true" && llmCallID != "" && userP != "" {
+		inlineTraceBlock = buildInlineTraceBlock(
+			activeEndpoint.Model,
+			shard.Patch,
+			userP,
+			llmRawResponse,
+			llmInputTokens,
+			llmOutputTokens,
+			llmCostUnits,
+		)
+	}
+
 	// Persist and publish comments.
 	var persisted []*store.ReviewComment
 	for _, sc := range scored {
 		traceID := trace.TraceIDForComment(dbShard.ID)
+		body := sc.Body
+		// Append collapsed trace details to high-confidence inline comments.
+		if inlineTraceBlock != "" && sc.Confidence == "high" {
+			body = sc.Body + "\n\n" + inlineTraceBlock
+		}
 		comment := &store.ReviewComment{
 			TaskID:        task.ID,
 			ShardID:       dbShard.ID,
 			FilePath:      sc.FilePath,
 			LineNo:        sc.LineNo,
-			Body:          sc.Body,
+			Body:          body,
 			Confidence:    sc.Confidence,
 			EvidenceJSON:  sc.EvidenceJSON,
 			Source:        sc.Source,
@@ -636,6 +669,46 @@ func (w *Worker) fetchGitHubDiff(ctx context.Context, task *store.ReviewTask) ([
 		return nil, "", "", err
 	}
 	return shards, fmt.Sprintf("PR #%d", task.PRNumber), "", nil
+}
+
+// buildInlineTraceBlock creates a collapsed Markdown<details> block containing
+// the diff, prompt, and model response for a review comment.
+// This is appended to high-confidence comment bodies when INLINE_TRACE=true.
+func buildInlineTraceBlock(model, patch, prompt, response string, inputTokens, outputTokens int, costUnits int64) string {
+	var sb strings.Builder
+
+	// Truncate large content so the comment stays readable
+	diffPreview := patch
+	if len(diffPreview) > 1200 {
+		diffPreview = diffPreview[:1200] + "\n... (diff truncated)"
+	}
+	promptPreview := prompt
+	if len(promptPreview) > 800 {
+		promptPreview = promptPreview[:800] + "\n... (prompt truncated)"
+	}
+	responsePreview := response
+	if len(responsePreview) > 1200 {
+		responsePreview = responsePreview[:1200] + "\n... (response truncated)"
+	}
+
+	sb.WriteString(fmt.Sprintf(
+		"\n<details>\n<summary>🔍 Review trace — %s · %d in / %d out tokens · %d cost_units</summary>\n\n",
+		model, inputTokens, outputTokens, costUnits,
+	))
+
+	sb.WriteString("**Diff reviewed:**\n\n```diff\n")
+	sb.WriteString(diffPreview)
+	sb.WriteString("\n```\n\n")
+
+	sb.WriteString("**Prompt sent to model:**\n\n```\n")
+	sb.WriteString(promptPreview)
+	sb.WriteString("\n```\n\n")
+
+	sb.WriteString("**Model raw response:**\n\n```\n")
+	sb.WriteString(responsePreview)
+	sb.WriteString("\n```\n\n</details>")
+
+	return sb.String()
 }
 
 func (w *Worker) fetchGitLabDiff(ctx context.Context, task *store.ReviewTask) ([]*engine.Shard, string, string, error) {
