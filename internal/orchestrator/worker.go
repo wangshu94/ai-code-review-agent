@@ -507,6 +507,7 @@ func (w *Worker) processShard(
 		inlineTraceBlock = buildInlineTraceBlock(
 			activeEndpoint.Model,
 			shard.Patch,
+			toolResults,
 			userP,
 			llmRawResponse,
 			llmInputTokens,
@@ -674,7 +675,7 @@ func (w *Worker) fetchGitHubDiff(ctx context.Context, task *store.ReviewTask) ([
 // buildInlineTraceBlock creates a collapsed Markdown<details> block containing
 // the diff, prompt, and model response for a review comment.
 // This is appended to high-confidence comment bodies when INLINE_TRACE=true.
-func buildInlineTraceBlock(model, patch, prompt, response string, inputTokens, outputTokens int, costUnits int64) string {
+func buildInlineTraceBlock(model, patch string, toolResults []*sandbox.ToolResult, prompt, response string, inputTokens, outputTokens int, costUnits int64) string {
 	var sb strings.Builder
 
 	// Truncate large content so the comment stays readable
@@ -695,6 +696,23 @@ func buildInlineTraceBlock(model, patch, prompt, response string, inputTokens, o
 		"\n<details>\n<summary>🔍 Review trace — %s · %d in / %d out tokens · %d cost_units</summary>\n\n",
 		model, inputTokens, outputTokens, costUnits,
 	))
+
+	// Tool results section
+	if len(toolResults) > 0 {
+		sb.WriteString("**Static analysis tools:**\n\n")
+		for _, tr := range toolResults {
+			icon := "✅"
+			if tr.Status == "failed" {
+				icon = "❌"
+			} else if tr.Status == "error" || tr.Status == "timeout" {
+				icon = "⚠️"
+			}
+			sb.WriteString(fmt.Sprintf("- %s `%s`: %s\n", icon, tr.Tool, tr.Summary))
+		}
+		sb.WriteString("\n")
+	} else {
+		sb.WriteString("**Static analysis tools:** none enabled\n\n")
+	}
 
 	sb.WriteString("**Diff reviewed:**\n\n```diff\n")
 	sb.WriteString(diffPreview)
