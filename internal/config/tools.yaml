@@ -1,0 +1,41 @@
+version: "1.0"
+tools:
+  - name: typecheck
+    description: "TypeScript type checking via tsc"
+    command: "tsc"
+    args: ["--noEmit", "--pretty", "false"]
+    timeout_seconds: 60
+    sandbox: true
+    output_format: "text"
+    enabled: true
+    languages: ["typescript"]
+
+  - name: eslint
+    description: "JavaScript/TypeScript linting via ESLint"
+    command: "eslint"
+    args: [".", "--format=json", "--max-warnings=0"]
+    timeout_seconds: 60
+    sandbox: true
+    output_format: "json"
+    enabled: true
+    languages: ["javascript", "typescript"]
+
+  - name: golangci-lint
+    description: "Go linting via golangci-lint"
+    command: "golangci-lint"
+    args: ["run", "--out-format=json", "--timeout=60s"]
+    timeout_seconds: 120
+    sandbox: true
+    output_format: "json"
+    enabled: true
+    languages: ["go"]
+
+  - name: secret_scan
+    description: "Scan for secrets and credentials in diff"
+    command: "secret-scan"
+    args: ["--format=json"]
+    timeout_seconds: 30
+    sandbox: true
+    output_format: "json"
+    enabled: true
+    languages: []

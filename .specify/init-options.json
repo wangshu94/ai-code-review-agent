@@ -1,0 +1,8 @@
+{
+  "ai": "codebuddy",
+  "feature_numbering": "sequential",
+  "here": false,
+  "integration": "codebuddy",
+  "script": "sh",
+  "speckit_version": "0.16.0"
+}

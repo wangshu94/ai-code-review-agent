@@ -1,0 +1,27 @@
+# Go binaries
+bin/
+*.exe
+*.test
+*.out
+
+# Vendor (not used, but guard)
+vendor/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+*.log
+tmp/

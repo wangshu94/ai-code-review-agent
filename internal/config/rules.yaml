@@ -1,0 +1,47 @@
+version: "1.0"
+rules:
+  - id: ts-type-error
+    description: "TypeScript type errors from tsc"
+    when:
+      tool: typecheck
+      status: failed
+      severity: error
+    output:
+      confidence: high
+      template: "TypeScript type error: {message}"
+
+  - id: eslint-error
+    description: "ESLint errors (not warnings)"
+    when:
+      tool: eslint
+      severity: error
+    output:
+      confidence: high
+      template: "ESLint rule violation ({rule}): {message}"
+
+  - id: go-lint-error
+    description: "golangci-lint errors"
+    when:
+      tool: golangci-lint
+      severity: error
+    output:
+      confidence: high
+      template: "Go lint error ({rule}): {message}"
+
+  - id: secret-detected
+    description: "Secret or credential detected in diff"
+    when:
+      tool: secret_scan
+      status: failed
+    output:
+      confidence: high
+      template: "Possible secret or credential detected. Review this line before merging."
+
+  - id: eslint-warning
+    description: "ESLint warnings as reference findings"
+    when:
+      tool: eslint
+      severity: warning
+    output:
+      confidence: reference
+      template: "ESLint warning ({rule}): {message}"

@@ -1,0 +1,571 @@
+package orchestrator
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+
+	githubclient "github.com/codereview/agent/internal/adapter/github"
+	gitlabclient "github.com/codereview/agent/internal/adapter/gitlab"
+	"github.com/codereview/agent/internal/config"
+	"github.com/codereview/agent/internal/engine"
+	"github.com/codereview/agent/internal/llmgateway"
+	"github.com/codereview/agent/internal/logger"
+	"github.com/codereview/agent/internal/sandbox"
+	"github.com/codereview/agent/internal/store"
+	"github.com/codereview/agent/internal/telemetry"
+	"github.com/codereview/agent/internal/trace"
+)
+
+// WorkerConfig holds all dependencies for the Worker.
+type WorkerConfig struct {
+	DB*store.DB
+	Cache       *store.Cache
+	ObjectStore *store.ObjectStore
+	Gateway     *llmgateway.Gateway
+	ToolReg     *config.ToolRegistry
+	RuleReg     *config.RuleRegistry
+	AppConfig   *config.Config
+}
+
+// Worker processes review tasks from the Redis queue.
+type Worker struct {
+	cfg WorkerConfig
+	sandboxRunner *sandbox.Runner
+	scorer       *engine.Scorer
+	ctxBuilder   *engine.ContextBuilder
+	promptRunner *engine.PromptRunner
+	traceWriter  *trace.Writer
+	reportGen    *ReportGenerator
+	budget       *BudgetGuard
+	checkpoint   *CheckpointManager
+	idempotency  *IdempotencyManager
+	log          *slog.Logger
+}
+
+// NewWorker creates a fully-wired Worker.
+func NewWorker(cfg WorkerConfig) *Worker {
+	return &Worker{
+		cfg:           cfg,
+		sandboxRunner: sandbox.NewRunner("/tmp/workspace"),
+		scorer:        engine.NewScorer(cfg.RuleReg.Rules),
+		ctxBuilder:    engine.NewContextBuilder(),
+		promptRunner:  engine.NewPromptRunner(cfg.Gateway),
+		traceWriter:   trace.NewWriter(cfg.ObjectStore),
+		reportGen:     NewReportGenerator(cfg.ObjectStore),
+		budget:        NewBudgetGuard(cfg.DB, cfg.Gateway, cfg.AppConfig),
+		checkpoint:    NewCheckpointManager(cfg.DB, cfg.Cache),
+		idempotency:   NewIdempotencyManager(cfg.DB, cfg.Cache),
+		log:           logger.Default.With(slog.String("component", "worker")),
+	}
+}
+
+// RunTask directly processes a specific task by ID, bypassing the queue.
+// Used by CLI tools and tests that create a task and want immediate processing.
+func (w *Worker) RunTask(ctx context.Context, taskID string) error {
+	if err := w.processTask(ctx, taskID); err != nil {
+		w.log.ErrorContext(ctx, "task failed",
+			slog.String(logger.KeyTaskID, taskID),
+			logger.Err(err))
+		_ = w.cfg.DB.UpdateTaskStatus(ctx, taskID, "failed", err.Error())
+		return err
+	}
+	Metrics.TasksProcessed.Inc()
+	return nil
+}
+
+// ProcessNext dequeues one task from Redis and processes it.
+// Returns nil if the queue is empty.
+func (w *Worker) ProcessNext(ctx context.Context, waitTimeout time.Duration) error {
+	taskID, err := w.cfg.Cache.DequeueTask(ctx, waitTimeout)
+	if err != nil {
+		return fmt.Errorf("dequeue: %w", err)
+	}
+	if taskID == "" {
+		return nil // queue empty
+	}
+
+	w.log.InfoContext(ctx, "dequeued task", slog.String(logger.KeyTaskID, taskID))
+	if err := w.processTask(ctx, taskID); err != nil {
+		w.log.ErrorContext(ctx, "task failed",
+			slog.String(logger.KeyTaskID, taskID),
+			logger.Err(err))
+		_ = w.cfg.DB.UpdateTaskStatus(ctx, taskID, "failed", err.Error())
+		Metrics.LLMErrors.Inc() // count task-level failures
+	}
+	_ = w.cfg.Cache.AckTask(ctx, taskID)
+	Metrics.TasksProcessed.Inc()
+	return nil
+}
+
+// RecoverProcessingTasks re-queues any tasks left in 'processing' state from a previous run.
+func (w *Worker) RecoverProcessingTasks(ctx context.Context) error {
+	tasks, err := w.cfg.DB.ListProcessingTasks(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range tasks {
+		w.log.InfoContext(ctx, "recovering task",
+			slog.String(logger.KeyTaskID, t.ID),
+			slog.Int("checkpoint_shard", t.CheckpointShard))
+		if err := w.cfg.Cache.EnqueueTask(ctx, t.ID); err != nil {
+			w.log.WarnContext(ctx, "re-enqueue failed",
+				slog.String(logger.KeyTaskID, t.ID),
+				logger.Err(err))
+		}
+	}
+	return nil
+}
+
+// processTask orchestrates the full review pipeline for one task.
+func (w *Worker) processTask(ctx context.Context, taskID string) error {
+	// Root OTel span for the entire task.
+	tr := telemetry.Tracer("worker")
+	ctx, span := tr.Start(ctx, "review.task")
+	defer span.End()
+	span.SetAttributes(attribute.String("task.id", taskID))
+
+	task, err := w.cfg.DB.GetTask(ctx, taskID)
+	if err != nil || task == nil {
+		span.SetStatus(codes.Error, "get task failed")
+		return fmt.Errorf("get task: %v", err)
+	}
+	span.SetAttributes(
+		attribute.String("task.platform", task.Platform),
+		attribute.String("task.repo", task.Repo),
+		attribute.Int("task.pr_number", task.PRNumber),
+	)
+
+	// Structured logger enriched with task context.
+	taskLog := logger.WithTask(w.log, task.ID, task.Platform, task.Repo)
+	ctx = logger.WithContext(ctx, taskLog)
+	taskLog.InfoContext(ctx, "processing task", slog.String("head_sha", task.HeadSHA))
+
+	_ = w.cfg.DB.UpdateTaskStatus(ctx, taskID, "processing", "")
+
+	// Fetch diff from platform.
+	shards, prTitle, prDesc, err := w.fetchAndSplitDiff(ctx, task)
+	if err != nil {
+		span.SetStatus(codes.Error, "fetch diff failed")
+		return fmt.Errorf("fetch diff: %w", err)
+	}
+	if len(shards) == 0 {
+		taskLog.InfoContext(ctx, "no code changes, generating empty report")
+		return w.finalizeTask(ctx, task, nil, prTitle)
+	}
+
+	span.SetAttributes(attribute.Int("task.shard_count", len(shards)))
+	taskLog.InfoContext(ctx, "diff fetched", slog.Int("shard_count", len(shards)))
+
+	// Create shard records in DB (idempotent).
+	dbShards := make([]*store.ReviewShard, len(shards))
+	for i, s := range shards {
+		dbShards[i] = &store.ReviewShard{
+			TaskID:     taskID,
+			ShardIndex: i,
+			FilePath:   s.FilePath,
+			PatchHash:  s.PatchHash,
+		}
+	}
+	if err := w.cfg.DB.CreateShards(ctx, dbShards); err != nil {
+		return fmt.Errorf("create shards: %w", err)
+	}
+
+	// Load checkpoint.
+	resumeFrom, err := w.checkpoint.Load(ctx, taskID, task.CheckpointShard)
+	if err != nil {
+		taskLog.WarnContext(ctx, "checkpoint load failed, starting from beginning", logger.Err(err))
+		resumeFrom = task.CheckpointShard + 1
+	}
+
+	var allComments []*store.ReviewComment
+
+	for i, shard := range shards {
+		if i< resumeFrom {
+			taskLog.InfoContext(ctx, "skipping completed shard",
+				slog.Int("shard_index", i),
+				slog.String("file_path", shard.FilePath))
+			continue
+		}
+
+		// Artificial delay for dev checkpoint-recovery testing.
+		if w.cfg.AppConfig.ShardDelaySeconds > 0 {
+			time.Sleep(time.Duration(w.cfg.AppConfig.ShardDelaySeconds) * time.Second)
+		}
+
+		dbShard := dbShards[i]
+		_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "processing", "running", "pending")
+
+		shardStart := time.Now()
+		comments, err := w.processShard(ctx, task, dbShard, shard, prTitle, prDesc)
+		Metrics.ShardDuration.Observe(time.Since(shardStart).Seconds())
+		Metrics.ShardsProcessed.Inc()
+
+		if err != nil {
+			taskLog.ErrorContext(ctx, "shard processing error",
+				slog.Int("shard_index", i),
+				slog.String("file_path", shard.FilePath),
+				logger.Err(err))
+			_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "completed", "error", "error")
+		} else {
+			_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "completed", "completed", "completed")
+		}
+
+		allComments = append(allComments, comments...)
+
+		// Persist checkpoint after each shard.
+		if err := w.checkpoint.Save(ctx, taskID, i); err != nil {
+			taskLog.WarnContext(ctx, "checkpoint save failed", logger.Err(err))
+		}
+	}
+
+	return w.finalizeTask(ctx, task, allComments, prTitle)
+}
+
+// processShard runs tools and LLM for one file shard.
+func (w *Worker) processShard(
+	ctx context.Context,
+	task *store.ReviewTask,
+	dbShard *store.ReviewShard,
+	shard *engine.Shard,
+	prTitle, prDesc string,
+) ([]*store.ReviewComment, error) {
+	// Child OTel span for shard processing.
+	tr := telemetry.Tracer("worker")
+	ctx, span := tr.Start(ctx, "review.shard")
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("shard.id", dbShard.ID),
+		attribute.String("shard.file_path", shard.FilePath),
+		attribute.String("shard.language", shard.Language),
+	)
+
+	shardLog := logger.WithShard(logger.FromContext(ctx), dbShard.ID, shard.FilePath)
+
+	// Write diff snapshot to object storage.
+	_ = w.traceWriter.WriteDiffSnapshot(ctx, task.ID, dbShard.ID, shard.FilePath, shard.Patch)
+
+	// Determine applicable tools for this file's language.
+	tools := w.cfg.ToolReg.EnabledToolsForLanguage(shard.Language)
+
+	var toolResults []*sandbox.ToolResult
+	var toolRunIDs []string
+
+	for _, tool := range tools {
+		toolStart := time.Now()
+
+		// Child span per tool execution.
+		_, toolSpan := tr.Start(ctx, "review.tool")
+		toolSpan.SetAttributes(
+			attribute.String("tool.name", tool.Name),
+			attribute.String("shard.id", dbShard.ID),
+		)
+
+		now := time.Now()
+		tr2 := &store.ToolRun{
+			TaskID:    task.ID,
+			ShardID:   dbShard.ID,
+			ToolName:  tool.Name,
+			Status:    "running",
+			StartedAt: &now,
+		}
+		_ = w.cfg.DB.CreateToolRun(ctx, tr2)
+
+		result, runErr := w.sandboxRunner.Run(ctx, tool)
+		fin := time.Now()
+		tr2.FinishedAt = &fin
+		Metrics.ToolExecDuration.Observe(time.Since(toolStart).Seconds())
+
+		if runErr != nil {
+			tr2.Status = "error"
+			tr2.Summary = runErr.Error()
+			Metrics.ToolFailures.Inc()
+			toolSpan.SetStatus(codes.Error, runErr.Error())
+			shardLog.WarnContext(ctx, "tool execution failed",
+				slog.String(logger.KeyTool, tool.Name),
+				logger.Err(runErr))
+		} else {
+			tr2.Status = result.Status
+			tr2.Summary = result.Summary
+			outputRef := store.KeyForToolOutput(task.ID, tr2.ID)
+			_ = w.traceWriter.WriteToolOutput(ctx, task.ID, tr2.ID, result.RawOutput)
+			tr2.RawOutputRef = outputRef
+			toolResults = append(toolResults, result)
+			toolSpan.SetAttributes(
+				attribute.String("tool.status", result.Status),
+				attribute.String("tool.summary", result.Summary),
+			)
+			shardLog.InfoContext(ctx, "tool completed",
+				slog.String(logger.KeyTool, tool.Name),
+				slog.String("status", result.Status),
+				slog.String("summary", result.Summary))
+		}
+		toolSpan.End()
+		_ = w.cfg.DB.CreateToolRun(ctx, tr2)
+		toolRunIDs = append(toolRunIDs, tr2.ID)
+	}
+
+	// Score tool results into comments.
+	var scored []*engine.ScoredComment
+	for _, result := range toolResults {
+		scored = append(scored, w.scorer.ScoreToolResult(task.ID, result, shard.FilePath)...)
+	}
+
+	// LLM review (if budget allows and patch is non-empty).
+	var llmCallID string
+	tier := w.budget.Tier(ctx, task)
+	if tier != llmgateway.TierStop && shard.Patch != "" {
+		llmStart := time.Now()
+		traceID := fmt.Sprintf("trace-%s", dbShard.ID)
+		systemP, userP := w.ctxBuilder.BuildRequest(prTitle, prDesc, shard.FilePath, shard.Patch, toolResults, traceID,300)
+		req := llmgateway.CompletionRequest{
+			TaskID:       task.ID,
+			ShardID:      dbShard.ID,
+			SystemPrompt: systemP,
+			UserPrompt:   userP,
+			MaxTokens:    2000,
+			BudgetCtx: llmgateway.BudgetContext{
+				TaskID:      task.ID,
+				BudgetLimit: task.BudgetLimit,
+				BudgetUsed:  task.BudgetUsed,
+				Tier:        tier,
+			},
+		}
+
+		// Child span for LLM call.
+		_, llmSpan := tr.Start(ctx, "review.llm_call")
+		llmSpan.SetAttributes(
+			attribute.String("shard.id", dbShard.ID),
+			attribute.String("budget.tier", fmt.Sprintf("%d", int(tier))),
+		)
+
+		now := time.Now()
+		lc := &store.LLMCall{TaskID: task.ID, ShardID: dbShard.ID, Status: "running", StartedAt: &now}
+		_ = w.cfg.DB.CreateLLMCall(ctx, lc)
+		llmCallID = lc.ID
+
+		_ = w.traceWriter.WritePrompt(ctx, task.ID, lc.ID, userP)
+
+		runResult, runErr := w.promptRunner.Run(ctx, req)
+		fin := time.Now()
+		lc.FinishedAt = &fin
+		Metrics.LLMCallDuration.Observe(time.Since(llmStart).Seconds())
+
+		if runErr != nil {
+			lc.Status = "error"
+			if runErr == llmgateway.ErrBudgetExceeded {
+				lc.Status = "budget_exceeded"
+				_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "completed", "completed", "budget_exceeded")
+				shardLog.InfoContext(ctx, "LLM skipped: budget exceeded")
+			} else {
+				Metrics.LLMErrors.Inc()
+				shardLog.WarnContext(ctx, "LLM call failed", logger.Err(runErr))
+			}
+			llmSpan.SetStatus(codes.Error, runErr.Error())
+		} else {
+			lc.Status = "completed"
+			lc.Model = runResult.Model
+			lc.InputTokens = runResult.InputTokens
+			lc.OutputTokens = runResult.OutputTokens
+			lc.CostUnits = runResult.CostUnits
+			lc.PromptRef = store.KeyForPrompt(task.ID, lc.ID)
+			lc.ResponseRef = store.KeyForResponse(task.ID, lc.ID)
+
+			_ = w.traceWriter.WriteResponse(ctx, task.ID, lc.ID, map[string]string{"content": runResult.Content})
+
+			newUsed, _ := w.cfg.DB.IncrementBudgetUsed(ctx, task.ID, runResult.CostUnits)
+			task.BudgetUsed = newUsed
+
+			llmComments := w.scorer.ScoreLLMResponse(task.ID, runResult.Content, shard.FilePath, fmt.Sprintf("trace-%s", dbShard.ID))
+			scored = append(scored, llmComments...)
+
+			llmSpan.SetAttributes(
+				attribute.String("llm.model", runResult.Model),
+				attribute.Int("llm.input_tokens", runResult.InputTokens),
+				attribute.Int("llm.output_tokens", runResult.OutputTokens),
+				attribute.Int64("llm.cost_units", runResult.CostUnits),
+			)
+			shardLog.InfoContext(ctx, "LLM call completed",
+				slog.String(logger.KeyModel, runResult.Model),
+				slog.Int("input_tokens", runResult.InputTokens),
+				slog.Int("output_tokens", runResult.OutputTokens),
+				slog.Int64("cost_units", runResult.CostUnits))
+		}
+		llmSpan.End()
+		_ = w.cfg.DB.CreateLLMCall(ctx, lc)
+	}
+
+	// Persist and publish comments.
+	var persisted []*store.ReviewComment
+	for _, sc := range scored {
+		traceID := trace.TraceIDForComment(dbShard.ID)
+		comment := &store.ReviewComment{
+			TaskID:        task.ID,
+			ShardID:       dbShard.ID,
+			FilePath:      sc.FilePath,
+			LineNo:        sc.LineNo,
+			Body:          sc.Body,
+			Confidence:    sc.Confidence,
+			EvidenceJSON:  sc.EvidenceJSON,
+			Source:        sc.Source,
+			TraceID:       traceID,
+			PublishStatus: "pending",
+			DedupeKey:     sc.DedupeKey,
+		}
+
+		inserted, err := w.cfg.DB.CreateComment(ctx, comment)
+		if err != nil || !inserted {
+			continue // duplicate or DB error
+		}
+
+		_ = w.traceWriter.WriteComment(ctx, task.ID, comment.ID, &trace.TraceRecord{
+			TraceID:         traceID,
+			TaskID:          task.ID,
+			ShardID:         dbShard.ID,
+			FilePath:        shard.FilePath,
+			ToolRunIDs:      toolRunIDs,
+			LLMCallID:       llmCallID,
+			DiffSnapshotRef: store.KeyForDiffSnapshot(task.ID, dbShard.ID),
+			PromptRef:       store.KeyForPrompt(task.ID, llmCallID),
+			ResponseRef:     store.KeyForResponse(task.ID, llmCallID),
+			CommentRef:      store.KeyForComment(task.ID, comment.ID),
+			Confidence:      sc.Confidence,
+			PublishStatus:   "pending",
+			CreatedAt:       time.Now(),
+		})
+
+		// Publish high-confidence comments inline.
+		if sc.Confidence == "high" && task.TriggerMode != "report_only" {
+			if err := w.publishInlineComment(ctx, task, comment); err != nil {
+				shardLog.WarnContext(ctx, "publish comment failed",
+					slog.String("comment_id", comment.ID),
+					logger.Err(err))
+			} else {
+				_ = w.cfg.DB.MarkCommentPublished(ctx, comment.ID)
+				Metrics.CommentsPublished.Inc()
+			}
+		}
+
+		persisted = append(persisted, comment)
+	}
+	return persisted, nil
+}
+
+// publishInlineComment routes a comment to the appropriate platform client.
+func (w *Worker) publishInlineComment(ctx context.Context, task *store.ReviewTask, comment *store.ReviewComment) error {
+	published, err := w.idempotency.Check(ctx, task.ID, comment.DedupeKey)
+	if err != nil || published {
+		return err
+	}
+
+	switch task.Platform {
+	case "github":
+		client := githubclient.NewClient(w.cfg.AppConfig.GitHubToken)
+		lineNo := 0
+		if comment.LineNo != nil {
+			lineNo = *comment.LineNo
+		}
+		if lineNo > 0 {
+			if err := client.PostInlineComment(ctx, task.Repo, task.PRNumber, task.HeadSHA,
+				comment.FilePath, lineNo, comment.Body); err != nil {
+				return err
+			}
+		} else {
+			if err := client.PostPRComment(ctx, task.Repo, task.PRNumber, comment.Body); err != nil {
+				return err
+			}
+		}
+	case "gitlab":
+		client := gitlabclient.NewClient(w.cfg.AppConfig.GitLabToken, "")
+		lineNo := 0
+		if comment.LineNo != nil {
+			lineNo = *comment.LineNo
+		}
+		// Phase 2: try inline discussion; fall back to MR note on error.
+		if lineNo > 0 {
+			err := client.PostMRDiffComment(ctx, task.Repo, task.PRNumber,
+				task.HeadSHA, comment.FilePath, lineNo, comment.Body)
+			if err != nil {
+				// Fall back to general note rather than failing the publish step.
+				_ = client.PostMRNote(ctx, task.Repo, task.PRNumber, comment.Body)
+			}
+		} else {
+			if err := client.PostMRNote(ctx, task.Repo, task.PRNumber, comment.Body); err != nil {
+				return err
+			}
+		}
+	}
+
+	return w.idempotency.Mark(ctx, task.ID, comment.DedupeKey)
+}
+
+// finalizeTask generates and stores the report, then marks the task completed.
+func (w *Worker) finalizeTask(ctx context.Context, task *store.ReviewTask, comments []*store.ReviewComment, prTitle string) error {
+	if comments == nil {
+		comments, _ = w.cfg.DB.GetCommentsByTask(ctx, task.ID)
+	}
+	report := w.reportGen.Generate(task, comments, prTitle)
+	if err := w.traceWriter.WriteReport(ctx, task.ID, report); err != nil {
+		logger.FromContext(ctx).WarnContext(ctx, "write report failed", logger.Err(err))
+	}
+	logger.FromContext(ctx).InfoContext(ctx, "task completed",
+		slog.String(logger.KeyTaskID, task.ID),
+		slog.Int("comment_count", len(comments)))
+	return w.cfg.DB.UpdateTaskStatus(ctx, task.ID, "completed", "")
+}
+
+// fetchAndSplitDiff fetches the diff from GitHub/GitLab and splits it into shards.
+func (w *Worker) fetchAndSplitDiff(ctx context.Context, task *store.ReviewTask) ([]*engine.Shard, string, string, error) {
+	switch task.Platform {
+	case "github":
+		return w.fetchGitHubDiff(ctx, task)
+	case "gitlab":
+		return w.fetchGitLabDiff(ctx, task)
+	default:
+		return nil, "", "", fmt.Errorf("unknown platform: %s", task.Platform)
+	}
+}
+
+func (w *Worker) fetchGitHubDiff(ctx context.Context, task *store.ReviewTask) ([]*engine.Shard, string, string, error) {
+	client := githubclient.NewClient(w.cfg.AppConfig.GitHubToken)
+	files, err := client.GetPRFiles(ctx, task.Repo, task.PRNumber)
+	if err != nil {
+		return nil, "", "", err
+	}
+	var sb string
+	for _, f := range files {
+		if f.Patch != "" {
+			sb += fmt.Sprintf("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n%s\n",
+				f.Filename, f.Filename, f.Filename, f.Filename, f.Patch)
+		}
+	}
+	shards, err := engine.SplitDiff(sb)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return shards, fmt.Sprintf("PR #%d", task.PRNumber), "", nil
+}
+
+func (w *Worker) fetchGitLabDiff(ctx context.Context, task *store.ReviewTask) ([]*engine.Shard, string, string, error) {
+	client := gitlabclient.NewClient(w.cfg.AppConfig.GitLabToken, "")
+	diffs, err := client.GetMRDiffs(ctx, task.Repo, task.PRNumber)
+	if err != nil {
+		return nil, "", "", err
+	}
+	var sb string
+	for _, d := range diffs {
+		if d.Diff != "" {
+			sb += fmt.Sprintf("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n%s\n",
+				d.OldPath, d.NewPath, d.OldPath, d.NewPath, d.Diff)
+		}
+	}
+	shards, err := engine.SplitDiff(sb)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return shards, fmt.Sprintf("MR !%d", task.PRNumber), "", nil
+}

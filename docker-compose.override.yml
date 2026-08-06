@@ -1,0 +1,11 @@
+# Local development override for sandbox tool images.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.override.yml up
+#
+# To enable slow-shard mode for testing checkpoint recovery, set env vars
+# before running the worker binary:
+#   DEV_SHARD_DELAY_SECONDS=5go run ./cmd/worker
+#
+# Sandbox tool images are built separately:
+#   docker build -t typecheck-sandbox:latest ./sandbox/images/typecheck
+#   docker build -t eslint-sandbox:latest ./sandbox/images/eslint
+#   docker build -t golangci-lint-sandbox:latest ./sandbox/images/golangci-lint
