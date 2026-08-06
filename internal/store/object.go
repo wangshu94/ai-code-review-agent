@@ -5,40 +5,42 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-// ObjectStore wraps an S3/MinIO client.
+// ObjectStore wraps a MinIO/S3-compatible client.
 type ObjectStore struct {
-	client *s3.Client
+	client *minio.Client
 	bucket string
 }
 
-// NewObjectStore creates a new ObjectStore. endpoint is optional (for MinIO).
+// NewObjectStore creates a new ObjectStore connected to the given S3-compatible endpoint.
+// endpoint should be host:port (e.g. "localhost:9000"). Pass empty string to use AWS S3 default.
 func NewObjectStore(ctx context.Context, endpoint, region, accessKey, secretKey, bucket string) (*ObjectStore, error) {
-	var opts []func(*awsconfig.LoadOptions) error
-	opts = append(opts, awsconfig.WithRegion(region))
-	opts = append(opts, awsconfig.WithCredentialsProvider(
-		credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
-	))
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("load aws config: %w", err)
+	// minio-go uses host:port format; strip http:// or https:// prefix if present.
+	host := endpoint
+	useSSL := false
+	if len(host) > 8 && host[:8] == "https://" {
+		host = host[8:]
+		useSSL = true
+	} else if len(host) > 7 && host[:7] == "http://" {
+		host = host[7:]
+	}
+	if host == "" {
+		host = "s3.amazonaws.com"
+		useSSL = true
 	}
 
-	var s3Opts []func(*s3.Options)
-	if endpoint != "" {
-		s3Opts = append(s3Opts, func(o *s3.Options) {
-			o.BaseEndpoint = aws.String(endpoint)
-			o.UsePathStyle = true // required for MinIO
-		})
+	client, err := minio.New(host, &minio.Options{
+		Creds:credentials.NewStaticV4(accessKey, secretKey, ""),
+		Secure: useSSL,
+		Region: region,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create minio client: %w", err)
 	}
-	client := s3.NewFromConfig(cfg, s3Opts...)
 
 	// Ensure bucket exists.
 	if err := ensureBucket(ctx, client, bucket, region); err != nil {
@@ -47,15 +49,15 @@ func NewObjectStore(ctx context.Context, endpoint, region, accessKey, secretKey,
 	return &ObjectStore{client: client, bucket: bucket}, nil
 }
 
-func ensureBucket(ctx context.Context, client *s3.Client, bucket, region string) error {
-	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)})
-	if err == nil {
-		return nil // already exists
+func ensureBucket(ctx context.Context, client *minio.Client, bucket, region string) error {
+	exists, err := client.BucketExists(ctx, bucket)
+	if err != nil {
+		return fmt.Errorf("check bucket %s: %w", bucket, err)
 	}
-	_, err = client.CreateBucket(ctx, &s3.CreateBucketInput{
-		Bucket: aws.String(bucket),
-	})
-	if err != nil && !strings.Contains(err.Error(), "BucketAlreadyOwnedByYou") {
+	if exists {
+		return nil
+	}
+	if err := client.MakeBucket(ctx, bucket, minio.MakeBucketOptions{Region: region}); err != nil {
 		return fmt.Errorf("create bucket %s: %w", bucket, err)
 	}
 	return nil
@@ -63,12 +65,10 @@ func ensureBucket(ctx context.Context, client *s3.Client, bucket, region string)
 
 // Put uploads data under the given key.
 func (o *ObjectStore) Put(ctx context.Context, key, contentType string, data []byte) error {
-	_, err := o.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:aws.String(o.bucket),
-		Key:         aws.String(key),
-		Body:        bytes.NewReader(data),
-		ContentType: aws.String(contentType),
-	})
+	_, err := o.client.PutObject(ctx, o.bucket, key,
+		bytes.NewReader(data), int64(len(data)),
+		minio.PutObjectOptions{ContentType: contentType},
+	)
 	if err != nil {
 		return fmt.Errorf("put %s: %w", key, err)
 	}
@@ -87,15 +87,16 @@ func (o *ObjectStore) PutJSON(ctx context.Context, key string, data []byte) erro
 
 // Get downloads an object and returns its bytes.
 func (o *ObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
-	out, err := o.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(o.bucket),
-		Key:    aws.String(key),
-	})
+	obj, err := o.client.GetObject(ctx, o.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("get %s: %w", key, err)
 	}
-	defer out.Body.Close()
-	return io.ReadAll(out.Body)
+	defer obj.Close()
+	data, err := io.ReadAll(obj)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", key, err)
+	}
+	return data, nil
 }
 
 // KeyForDiffSnapshot returns the object key for a shard's diff snapshot.
