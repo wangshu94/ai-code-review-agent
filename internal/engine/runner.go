@@ -25,6 +25,8 @@ func NewPromptRunner(gw *llmgateway.Gateway) *PromptRunner {
 // RunResult is the output from a single LLM invocation.
 type RunResult struct {
 	Content      string
+	ToolCalls    []llmgateway.ToolCall
+	FinishReason string
 	Model        string
 	InputTokens  int
 	OutputTokens int
@@ -58,6 +60,8 @@ func (p *PromptRunner) runWithRetry(ctx context.Context, callFn func() (*llmgate
 		if err == nil {
 			return &RunResult{
 				Content:      resp.Content,
+				ToolCalls:    resp.ToolCalls,
+				FinishReason: resp.FinishReason,
 				Model:        resp.Model,
 				InputTokens:  resp.InputTokens,
 				OutputTokens: resp.OutputTokens,

@@ -1,13 +1,26 @@
-version: "1.0"
+version: "2.0"
 # Tool execution modes:
 #   sandbox: true— runs inside Docker container (isolated, requires pre-built image)
 #   sandbox: false — runs directly on host (no Docker needed)
 #
-# requires_checkout: true  — needs a full project checkout (tsc, eslint, golangci-lint)
-# requires_checkout: false — can run on diff patch files only (semgrep)
+# availability: a boolean expression deciding whether a tool is active for the
+#   current review context (openclaw-style "availability planning"). Shape:
+#     signal | {any_of: [...]} | {all_of: [...]}
+#   signals (ANDed when set on the same node):
+#     always: true                                  -> always active
+#     languages: [ts, js, go, ...]                  -> active when PR contains this language
+#     config_file: "package.json"                   -> active when file present in checkout
+#     requires_checkout: true                       -> active only when a full checkout succeeded
+#     env: "ENABLE_X"                               -> active only when env var is set
 #
-# Tools with requires_checkout: true are automatically skipped when workspace
-# checkout fails. Semgrep (requires_checkout: false) runs as fallback in that case.
+# default_target: where the tool runs
+#   workspace  -> append the checked-out repo root as the scan target
+#   patch_file -> scan the shard's diff (written to a temp file); no checkout needed
+#   none       -> no target argument appended
+#
+# parameters: JSON Schema describing arguments the LLM may supply when selecting
+#   this tool via function calling (e.g. a `target` file path). Unknown keys are
+#   rejected. allowed_extra_args is an allowlist of extra CLI flags the LLM may pass.
 tools:
   - name: typecheck
     description: "TypeScript type checking via tsc"
@@ -16,9 +29,19 @@ tools:
     timeout_seconds: 60
     sandbox: false
     output_format: "text"
-    enabled: true
-    requires_checkout: true
-    languages: ["typescript"]
+    default_target: none
+    availability:
+      all_of:
+        - languages: ["typescript"]
+        - requires_checkout: true
+        - config_file: "tsconfig.json"
+    parameters:
+      type: object
+      properties:
+        target:
+          type: string
+          description: "Path relative to the repo root to type-check"
+      additionalProperties: false
 
   - name: eslint
     description: "JavaScript/TypeScript linting via ESLint"
@@ -27,9 +50,21 @@ tools:
     timeout_seconds: 60
     sandbox: false
     output_format: "json"
-    enabled: true
-    requires_checkout: true
-    languages: ["javascript", "typescript"]
+    default_target: workspace
+    availability:
+      all_of:
+        - any_of:
+            - languages: ["typescript"]
+            - languages: ["javascript"]
+        - requires_checkout: true
+        - config_file: "package.json"
+    parameters:
+      type: object
+      properties:
+        target:
+          type: string
+          description: "File or directory path relative to the repo root to lint"
+      additionalProperties: false
 
   - name: golangci-lint
     description: "Go linting via golangci-lint"
@@ -38,28 +73,32 @@ tools:
     timeout_seconds: 120
     sandbox: false
     output_format: "json"
-    enabled: false
-    requires_checkout: true
-    languages: ["go"]
+    default_target: workspace
+    availability:
+      all_of:
+        - languages: ["go"]
+        - requires_checkout: true
+        - config_file: "go.mod"
 
   - name: semgrep
-    description: "Semgrep static analysis — works on diff files, no checkout needed"
+    description: "Semgrep static analysis — works on the diff, no checkout needed"
     command: "semgrep"
     args: ["scan", "--config=auto", "--json", "--quiet"]
     timeout_seconds: 120
     sandbox: false
     output_format: "json"
-    enabled: true
-    requires_checkout: false
-    languages: []
+    default_target: patch_file
+    availability:
+      always: true
+    allowed_extra_args: ["--severity=ERROR"]
 
   - name: secret_scan
-    description: "Scan for secrets and credentials in diff"
+    description: "Scan for secrets and credentials in the diff"
     command: "secret-scan"
     args: ["--format=json"]
     timeout_seconds: 30
     sandbox: false
     output_format: "json"
-    enabled: false
-    requires_checkout: false
-    languages: []
+    default_target: patch_file
+    availability:
+      always: true

@@ -4,11 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/codereview/agent/internal/config"
 	"github.com/codereview/agent/internal/sandbox"
 )
+
+// placeholderRE matches any unresolved {placeholder} token (e.g. {rule}, {message}).
+var placeholderRE = regexp.MustCompile(`\{[a-zA-Z_]+\}`)
 
 // ScoredComment is a review comment with assigned confidence and evidence.
 type ScoredComment struct {
@@ -165,8 +169,13 @@ func ruleMatches(rule config.RuleConfig, result *sandbox.ToolResult, finding *sa
 	if rule.When.Status != "" && rule.When.Status != result.Status {
 		return false
 	}
-	if rule.When.Severity != "" && finding != nil && rule.When.Severity != finding.Severity {
-		return false
+	// A rule that constrains on severity is inherently finding-based: it must not
+	// match a finding-less result (e.g. a tool that failed to even run), otherwise a
+	// broken/aborted tool invocation would produce a fake per-finding lint comment.
+	if rule.When.Severity != "" {
+		if finding == nil || rule.When.Severity != finding.Severity {
+			return false
+		}
 	}
 	if rule.When.Contains != "" && !strings.Contains(result.RawOutput, rule.When.Contains) {
 		return false
@@ -174,16 +183,26 @@ func ruleMatches(rule config.RuleConfig, result *sandbox.ToolResult, finding *sa
 	return true
 }
 
-// expandTemplate substitutes {placeholders} in rule templates.
+// expandTemplate substitutes {placeholders} in rule templates. Placeholders whose
+// value is unavailable — because the finding is nil (status-only rule) or the
+// corresponding field is empty — are removed rather than emitted literally, so
+// callers never see raw "{rule}" / "{message}" text in a published comment.
 func expandTemplate(tmpl string, finding *sandbox.ToolFinding) string {
-	if finding == nil {
-		return tmpl
+	message, rule, filePath, line := "", "", "", ""
+	if finding != nil {
+		message = finding.Message
+		rule = finding.Rule
+		filePath = finding.FilePath
+		line = fmt.Sprintf("%d", finding.Line)
 	}
-	tmpl = strings.ReplaceAll(tmpl, "{message}", finding.Message)
-	tmpl = strings.ReplaceAll(tmpl, "{rule}", finding.Rule)
-	tmpl = strings.ReplaceAll(tmpl, "{filePath}", finding.FilePath)
-	tmpl = strings.ReplaceAll(tmpl, "{line}", fmt.Sprintf("%d", finding.Line))
-	return tmpl
+	tmpl = strings.ReplaceAll(tmpl, "{message}", message)
+	tmpl = strings.ReplaceAll(tmpl, "{rule}", rule)
+	tmpl = strings.ReplaceAll(tmpl, "{filePath}", filePath)
+	tmpl = strings.ReplaceAll(tmpl, "{line}", line)
+
+	// Drop any placeholders that were never substituted.
+	tmpl = placeholderRE.ReplaceAllString(tmpl, "")
+	return strings.TrimSpace(tmpl)
 }
 
 // buildCommentBody formats a comment body with the appropriate prefix.

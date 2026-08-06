@@ -48,6 +48,10 @@ type Config struct {
 	RulesConfigPath  string
 	ModelsConfigPath string // path to models.yaml; if set, LLM_API_KEY env var is not required
 
+	// Agentic tool selection (openclaw-style LLM function calling over the catalog)
+	AgenticTools         bool // when true, the LLM selects which catalog tools to run per shard
+	AgenticMaxIterations int  // max tool-call round-trips per shard
+
 	// Server
 	APIPort string
 }
@@ -80,6 +84,8 @@ func Load() (*Config, error) {
 		ToolsConfigPath:         getEnv("TOOLS_CONFIG_PATH", "internal/config/tools.yaml"),
 		RulesConfigPath:         getEnv("RULES_CONFIG_PATH", "internal/config/rules.yaml"),
 		ModelsConfigPath:        getEnv("MODELS_CONFIG_PATH", "internal/config/models.yaml"),
+		AgenticTools:            getEnvBool("AGENTIC_TOOLS", true),
+		AgenticMaxIterations:    getEnvInt("AGENTIC_MAX_ITERATIONS", 4),
 		APIPort:                 getEnv("API_PORT", "8080"),
 	}
 
@@ -122,6 +128,18 @@ func getEnvInt(key string, fallback int) int {
 	if v := os.Getenv(key); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
+		}
+	}
+	return fallback
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	if v := os.Getenv(key); v != "" {
+		switch v {
+		case "1", "true", "TRUE", "yes", "Y":
+			return true
+		case "0", "false", "FALSE", "no", "N":
+			return false
 		}
 	}
 	return fallback

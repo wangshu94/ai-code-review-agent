@@ -214,6 +214,21 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 		}
 	}
 
+	//---- Tool availability planning (openclaw-style, once per task) ----
+	// The review context (languages in the PR, config files present in the
+	// checkout, whether the checkout succeeded) decides which tools are active.
+	reviewCtx := BuildReviewContext(shards, workspaceDir)
+	activeTools := config.PlanTools(w.cfg.ToolReg, reviewCtx)
+	plannedNames := make([]string, 0, len(activeTools))
+	for _, t := range activeTools {
+		plannedNames = append(plannedNames, t.Name)
+	}
+	taskLog.InfoContext(ctx, "tool availability planned",
+		slog.Bool("checkout_ok", reviewCtx.CheckoutOK),
+		slog.Bool("agentic", w.cfg.AppConfig.AgenticTools),
+		slog.String("tools", strings.Join(plannedNames, ",")))
+	span.SetAttributes(attribute.String("task.planned_tools", strings.Join(plannedNames, ",")))
+
 	// Load checkpoint.
 	resumeFrom, err := w.checkpoint.Load(ctx, taskID, task.CheckpointShard)
 	if err != nil {
@@ -248,8 +263,7 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 			if globalResult, err := w.promptRunner.RunWithEndpoint(ctx, globalEndpoint, globalReq); err == nil {
 				globalAnalysis = &engine.GlobalAnalysis{Raw: globalResult.Content}
 				// Consume budget for global analysis call
-				newUsed, _ := w.cfg.DB.IncrementBudgetUsed(ctx, task.ID, globalResult.CostUnits)
-				task.BudgetUsed = newUsed
+				_ = w.budget.Consume(ctx, task, globalResult.CostUnits)
 				taskLog.InfoContext(ctx, "global analysis complete",
 					slog.Int64("cost_units", globalResult.CostUnits))
 			} else {
@@ -277,7 +291,7 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 		_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "processing", "running", "pending")
 
 		shardStart := time.Now()
-		comments, err := w.processShard(ctx, task, dbShard, shard, prTitle, prDesc, workspaceDir)
+		comments, err := w.processShard(ctx, task, dbShard, shard, prTitle, prDesc, workspaceDir, activeTools)
 		Metrics.ShardDuration.Observe(time.Since(shardStart).Seconds())
 		Metrics.ShardsProcessed.Inc()
 
@@ -309,7 +323,8 @@ func (w *Worker) processShard(
 	dbShard *store.ReviewShard,
 	shard *engine.Shard,
 	prTitle, prDesc string,
-	workspaceDir string, // empty = no checkout available; tools with requires_checkout will be skipped
+	workspaceDir string, // empty = no checkout available; tools requiring a checkout were already filtered out
+	activeTools []config.ToolConfig, // result of availability planning for the whole task
 ) ([]*store.ReviewComment, error) {
 	// Child OTel span for shard processing.
 	tr := telemetry.Tracer("worker")
@@ -326,104 +341,20 @@ func (w *Worker) processShard(
 	// Write diff snapshot to object storage.
 	_ = w.traceWriter.WriteDiffSnapshot(ctx, task.ID, dbShard.ID, shard.FilePath, shard.Patch)
 
-	// Determine applicable tools for this file's language.
-	allTools := w.cfg.ToolReg.EnabledToolsForLanguage(shard.Language)
-
-	// Use a runner pointing at the checked-out workspace (or "" if checkout failed).
-	shardRunner := sandbox.NewRunner(workspaceDir)
+	// Narrow the task-level availability plan to this file's language. Non-language
+	// constraints (checkout, config files) were already resolved during planning.
+	var shardTools []config.ToolConfig
+	for _, t := range activeTools {
+		if config.ToolMatchesLanguage(t, shard.Language) {
+			shardTools = append(shardTools, t)
+		}
+	}
 
 	var toolResults []*sandbox.ToolResult
 	var toolRunIDs []string
-
-	for _, tool := range allTools {
-		// Skip tools that need a full project checkout when none is available.
-		if tool.RequiresCheckout && workspaceDir == "" {
-			shardLog.InfoContext(ctx, "skipping tool (no workspace)",
-				slog.String(logger.KeyTool, tool.Name))
-			continue
-		}
-
-		// For semgrep without a workspace: scan the shard patch written to a temp file.
-		// For semgrep with a workspace: scan the workspace directory.
-		runTool := tool
-		if tool.Name == "semgrep" {
-			if workspaceDir != "" {
-				// Append workspace dir as the scan target
-				runTool.Args = append(append([]string{}, tool.Args...), workspaceDir)
-			} else if shard.Patch != "" {
-				// Write patch to temp file and scan it
-				tmpF, tmpErr := os.CreateTemp("", "semgrep-patch-*.diff")
-				if tmpErr == nil {
-					_, _ = tmpF.WriteString(shard.Patch)
-					tmpF.Close()
-					defer os.Remove(tmpF.Name())
-					runTool.Args = append(append([]string{}, tool.Args...), tmpF.Name())
-				}
-			}
-		}
-
-		toolStart := time.Now()
-
-		// Child span per tool execution.
-		_, toolSpan := tr.Start(ctx, "review.tool")
-		toolSpan.SetAttributes(
-			attribute.String("tool.name", tool.Name),
-			attribute.String("shard.id", dbShard.ID),
-		)
-
-		now := time.Now()
-		tr2 := &store.ToolRun{
-			TaskID:    task.ID,
-			ShardID:   dbShard.ID,
-			ToolName:  tool.Name,
-			Status:    "running",
-			StartedAt: &now,
-		}
-		_ = w.cfg.DB.CreateToolRun(ctx, tr2)
-
-		result, runErr := shardRunner.Run(ctx, runTool)
-		fin := time.Now()
-		tr2.FinishedAt = &fin
-		Metrics.ToolExecDuration.Observe(time.Since(toolStart).Seconds())
-
-		if runErr != nil {
-			tr2.Status = "error"
-			tr2.Summary = runErr.Error()
-			Metrics.ToolFailures.Inc()
-			toolSpan.SetStatus(codes.Error, runErr.Error())
-			shardLog.WarnContext(ctx, "tool execution failed",
-				slog.String(logger.KeyTool, tool.Name),
-				logger.Err(runErr))
-		} else {
-			tr2.Status = result.Status
-			tr2.Summary = result.Summary
-			outputRef := store.KeyForToolOutput(task.ID, tr2.ID)
-			_ = w.traceWriter.WriteToolOutput(ctx, task.ID, tr2.ID, result.RawOutput)
-			tr2.RawOutputRef = outputRef
-			toolResults = append(toolResults, result)
-			toolSpan.SetAttributes(
-				attribute.String("tool.status", result.Status),
-				attribute.String("tool.summary", result.Summary),
-			)
-			shardLog.InfoContext(ctx, "tool completed",
-				slog.String(logger.KeyTool, tool.Name),
-				slog.String("status", result.Status),
-				slog.String("summary", result.Summary))
-		}
-		toolSpan.End()
-		_ = w.cfg.DB.CreateToolRun(ctx, tr2)
-		toolRunIDs = append(toolRunIDs, tr2.ID)
-	}
-
-	// Score tool results into comments.
 	var scored []*engine.ScoredComment
-	for _, result := range toolResults {
-		scored = append(scored, w.scorer.ScoreToolResult(task.ID, result, shard.FilePath)...)
-	}
 
-	// LLM review (if budget allows and patch is non-empty).
-	// Registry-based path: SelectModel + EnsureAffordable
-	// Legacy path (no registry): fall back to Tier-based approach
+	// LLM state, shared by the agentic and deterministic paths.
 	var llmCallID string
 	var llmSkip bool
 	var activeEndpoint config.ModelEndpoint
@@ -432,6 +363,11 @@ func (w *Worker) processShard(
 	var llmInputTokens, llmOutputTokens int
 	var llmCostUnits int64
 	var userP string // last prompt sent to LLM, kept for trace block
+
+	// Model selection / budget gate. This runs *before* tools because in agentic
+	// mode the model itself decides which tools to call, so it needs an endpoint.
+	// Registry-based path: SelectModel + EnsureAffordable
+	// Legacy path (no registry): fall back to Tier-based approach
 	if w.cfg.ModelRegistry != nil {
 		ratio := float64(task.BudgetUsed) / float64(task.BudgetLimit)
 		if task.BudgetLimit == 0 {
@@ -460,7 +396,55 @@ func (w *Worker) processShard(
 			shardLog.InfoContext(ctx, "LLM skipped: budget exceeded (legacy tier)")
 		}
 	}
-	if !llmSkip && shard.Patch != "" {
+
+	// Agentic mode: hand the planned catalog to the model as callable functions and
+	// let it decide which (if any) to run. Otherwise run every planned tool up front.
+	agentic := w.cfg.AppConfig.AgenticTools && !llmSkip && shard.Patch != ""
+	if agentic {
+		res, agErr := w.runAgenticReview(ctx, task, dbShard, shard, prTitle, prDesc,
+			shardTools, workspaceDir, activeEndpoint)
+		if agErr != nil {
+			shardLog.WarnContext(ctx, "agentic review failed", logger.Err(agErr))
+		}
+		if res != nil {
+			toolResults = res.ToolResults
+			toolRunIDs = res.ToolRunIDs
+			llmCallID = res.LLMCallID
+			userP = res.UserPrompt
+			llmRawResponse = res.RawResponse
+			llmInputTokens = res.InputTokens
+			llmOutputTokens = res.OutputTokens
+			llmCostUnits = res.CostUnits
+			if res.Content != "" {
+				scored = append(scored, w.scorer.ScoreLLMResponse(task.ID, res.Content,
+					shard.FilePath, fmt.Sprintf("trace-%s", dbShard.ID))...)
+			}
+			shardLog.InfoContext(ctx, "agentic review complete",
+				slog.Int("tools_executed", len(res.ToolResults)),
+				slog.Int64("cost_units", res.CostUnits))
+		}
+	} else {
+		// Deterministic baseline: run every tool the plan selected for this shard.
+		shardRunner := sandbox.NewRunner(workspaceDir)
+		for _, tool := range shardTools {
+			resolved, cleanup := resolveToolForShard(tool, "", nil, shard, workspaceDir)
+			result, runID, runErr := w.runToolAndRecord(ctx, task, dbShard, shard, resolved, shardRunner)
+			if cleanup != nil {
+				cleanup()
+			}
+			toolRunIDs = append(toolRunIDs, runID)
+			if runErr == nil {
+				toolResults = append(toolResults, result)
+			}
+		}
+	}
+
+	// Score tool results into comments (both paths).
+	for _, result := range toolResults {
+		scored = append(scored, w.scorer.ScoreToolResult(task.ID, result, shard.FilePath)...)
+	}
+
+	if !agentic && !llmSkip && shard.Patch != "" {
 		llmStart := time.Now()
 		traceID := fmt.Sprintf("trace-%s", dbShard.ID)
 		maxCtxTokens := 300
@@ -538,8 +522,7 @@ func (w *Worker) processShard(
 
 			_ = w.traceWriter.WriteResponse(ctx, task.ID, lc.ID, map[string]string{"content": runResult.Content})
 
-			newUsed, _ := w.cfg.DB.IncrementBudgetUsed(ctx, task.ID, runResult.CostUnits)
-			task.BudgetUsed = newUsed
+			_ = w.budget.Consume(ctx, task, runResult.CostUnits)
 
 			// Capture for inline trace block
 			llmRawResponse = runResult.Content
@@ -776,7 +759,7 @@ func buildInlineTraceBlock(model, patch string, toolResults []*sandbox.ToolResul
 		}
 		sb.WriteString("\n")
 	} else {
-		sb.WriteString("**Static analysis tools:** none enabled\n\n")
+		sb.WriteString("**Static analysis tools:** none selected\n\n")
 	}
 
 	sb.WriteString("**Diff reviewed:**\n\n```diff\n")

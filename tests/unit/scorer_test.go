@@ -160,6 +160,71 @@ func TestScoreToolResult_EvidenceJSON_Structure(t *testing.T) {
 	assert.NotEmpty(t, ev["rule"])
 }
 
+// --- expandTemplate / ruleMatches regression tests ---
+
+// A failed tool run with no findings must not produce a per-finding lint comment.
+// Reproduces the published "[高置信度] ESLint rule violation ({rule}): {message}" bug
+// where a tool failure (e.g. binary missing) matched the severity-based eslint-error
+// rule via the finding-less Case 2 path.
+func TestScoreToolResult_FailedToolNoFindings_NoLintComment(t *testing.T) {
+	scorer := engine.NewScorer(testRules())
+	result := &sandbox.ToolResult{
+		Tool:      "eslint",
+		Status:    "failed",
+		Findings:  []sandbox.ToolFinding{},
+		RawOutput: "executable file not found in $PATH",
+	}
+
+	comments := scorer.ScoreToolResult("task-1", result, "src/a.ts")
+	assert.Empty(t, comments)
+}
+
+// A finding-less result whose rule template still contains {placeholders} must not
+// emit them literally. This is the exact expandTemplate failure mode published to PR #3.
+func TestScoreToolResult_NilFindingTemplatedRule_NoLiteralPlaceholders(t *testing.T) {
+	rules := []config.RuleConfig{
+		{
+			ID: "custom-status",
+			When: config.RuleWhen{
+				Tool:   "my_tool",
+				Status: "failed",
+			},
+			Output: config.RuleOutput{Confidence: "high", Template: "Tool failed ({rule}): {message}"},
+		},
+	}
+	scorer := engine.NewScorer(rules)
+	result := &sandbox.ToolResult{
+		Tool:      "my_tool",
+		Status:    "failed",
+		Findings:  []sandbox.ToolFinding{},
+		RawOutput: "boom",
+	}
+
+	comments := scorer.ScoreToolResult("task-1", result, "src/x.ts")
+	require.Len(t, comments, 1)
+	assert.NotContains(t, comments[0].Body, "{rule}")
+	assert.NotContains(t, comments[0].Body, "{message}")
+}
+
+// A non-nil finding with empty Rule/Message must still resolve the template without
+// leaving literal placeholders behind.
+func TestScoreToolResult_EmptyRuleMessage_NoLiteralPlaceholders(t *testing.T) {
+	scorer := engine.NewScorer(testRules())
+	result := &sandbox.ToolResult{
+		Tool:   "eslint",
+		Status: "failed",
+		Findings: []sandbox.ToolFinding{
+			{FilePath: "src/a.ts", Line: 10, Severity: "error", Rule: "", Message: ""},
+		},
+		RawOutput: "err",
+	}
+
+	comments := scorer.ScoreToolResult("task-1", result, "src/a.ts")
+	require.Len(t, comments, 1)
+	assert.NotContains(t, comments[0].Body, "{rule}")
+	assert.NotContains(t, comments[0].Body, "{message}")
+}
+
 // --- DedupeKey stability tests ---
 
 func TestDedupeKey_DeterministicAcrossCallsForSameInput(t *testing.T) {

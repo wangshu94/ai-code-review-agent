@@ -12,17 +12,50 @@ import (
 
 // -------- Tool / Rule registry (existing) --------
 
-type ToolConfig struct {
-	Name             string   `yaml:"name"`
-	Description      string   `yaml:"description"`
-	Command          string   `yaml:"command"`
-	Args             []string `yaml:"args"`
-	TimeoutSeconds   int      `yaml:"timeout_seconds"`
-	Sandbox          bool     `yaml:"sandbox"`
-	OutputFormat     string   `yaml:"output_format"`
-	Enabled          bool     `yaml:"enabled"`
+// ToolAvailabilitySignal is a single leaf condition in an availability expression.
+// At least one leaf signal set on a node is ANDed together.
+type ToolAvailabilitySignal struct {
+	Always           bool     `yaml:"always"`
 	Languages        []string `yaml:"languages"`
-	RequiresCheckout bool     `yaml:"requires_checkout"` // skip when no workspace checkout is available
+	ConfigFile       string   `yaml:"config_file"`
+	RequiresCheckout *bool    `yaml:"requires_checkout"`
+	Env              string   `yaml:"env"`
+}
+
+// ToolAvailability is a boolean expression over availability signals, mirroring
+// openclaw's ToolAvailabilityExpression. A node is satisfied when:
+//   - any_of is non-empty and at least one child is satisfied, OR
+//   - all_of is non-empty and every child is satisfied, OR
+//   - the leaf ToolAvailabilitySignal on this node is satisfied.
+// An empty node (no signals, no any_of, no all_of) is NEVER satisfied (fail-closed).
+type ToolAvailability struct {
+	ToolAvailabilitySignal `yaml:",inline"`
+	AnyOf                  []ToolAvailability `yaml:"any_of"`
+	AllOf                  []ToolAvailability `yaml:"all_of"`
+}
+
+// ReviewContext captures the environment a tool selection is evaluated against.
+// Built once per review task from the whole-PR diff/checkout (openclaw calls this
+// "availability planning").
+type ReviewContext struct {
+	Languages   map[string]bool
+	ConfigFiles map[string]bool
+	CheckoutOK  bool
+	Env         map[string]string
+}
+
+type ToolConfig struct {
+	Name             string         `yaml:"name"`
+	Description      string         `yaml:"description"`
+	Command          string         `yaml:"command"`
+	Args             []string       `yaml:"args"`
+	TimeoutSeconds   int            `yaml:"timeout_seconds"`
+	Sandbox          bool           `yaml:"sandbox"`
+	OutputFormat     string         `yaml:"output_format"`
+	Parameters       map[string]any `yaml:"parameters"`         // JSON Schema object describing LLM-supplied args
+	AllowedExtraArgs []string       `yaml:"allowed_extra_args"` // allowlist for LLM-supplied CLI flags
+	DefaultTarget    string         `yaml:"default_target"`     // workspace | patch_file | none
+	Availability     ToolAvailability `yaml:"availability"`
 }
 
 type ToolRegistry struct {
@@ -156,15 +189,71 @@ func LoadToolRegistry(path string) (*ToolRegistry, error) {
 		return nil, fmt.Errorf("read tools config %s: %w", path, err)
 	}
 	var reg ToolRegistry
-	if err := yaml.Unmarshal(data, &reg); err != nil {
+	// Strict decode: unknown fields (e.g. the old `enabled`/`languages`) fail fast.
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&reg); err != nil {
 		return nil, fmt.Errorf("parse tools config: %w", err)
 	}
 	for i := range reg.Tools {
-		if reg.Tools[i].TimeoutSeconds == 0 {
-			reg.Tools[i].TimeoutSeconds = 60
+		t := &reg.Tools[i]
+		if t.TimeoutSeconds == 0 {
+			t.TimeoutSeconds = 60
 		}
+		if t.Name == "" {
+			return nil, fmt.Errorf("tools config: tool at index %d has empty name", i)
+		}
+		if t.Command == "" {
+			return nil, fmt.Errorf("tools config: tool %q has empty command", t.Name)
+		}
+		if t.DefaultTarget == "" {
+			t.DefaultTarget = "none"
+		}
+		switch t.DefaultTarget {
+		case "workspace", "patch_file", "none":
+		default:
+			return nil, fmt.Errorf("tools config: tool %q default_target %q must be workspace|patch_file|none", t.Name, t.DefaultTarget)
+		}
+		if t.Availability.isEmptyExpr() {
+			return nil, fmt.Errorf("tools config: tool %q has empty availability (use {always:true} to always run)", t.Name)
+		}
+		normalizeParameters(t)
 	}
 	return &reg, nil
+}
+
+// normalizeParameters makes sure every tool exposes a well-formed JSON Schema
+// object, since LLM function-calling APIs reject a missing/!object schema.
+// Tools declaring allowed_extra_args also get a matching `extra_args` property so
+// the model can discover the allowlist.
+func normalizeParameters(t *ToolConfig) {
+	if t.Parameters == nil {
+		t.Parameters = map[string]any{"type": "object"}
+	}
+	if _, ok := t.Parameters["type"]; !ok {
+		t.Parameters["type"] = "object"
+	}
+	props, ok := t.Parameters["properties"].(map[string]any)
+	if !ok {
+		props = map[string]any{}
+		t.Parameters["properties"] = props
+	}
+	if len(t.AllowedExtraArgs) > 0 {
+		if _, exists := props["extra_args"]; !exists {
+			allowed := make([]any, 0, len(t.AllowedExtraArgs))
+			for _, a := range t.AllowedExtraArgs {
+				allowed = append(allowed, a)
+			}
+			props["extra_args"] = map[string]any{
+				"type":        "array",
+				"description": "Extra CLI flags; only the listed values are accepted.",
+				"items":       map[string]any{"type": "string", "enum": allowed},
+			}
+		}
+	}
+	if _, ok := t.Parameters["additionalProperties"]; !ok {
+		t.Parameters["additionalProperties"] = false
+	}
 }
 
 func LoadRuleRegistry(path string) (*RuleRegistry, error) {
@@ -308,23 +397,125 @@ func expandEnvVarOptional(value string) (string, error) {
 	return resolved, nil
 }
 
-// EnabledToolsForLanguage returns tools enabled for the given file language extension.
-func (r *ToolRegistry) EnabledToolsForLanguage(lang string) []ToolConfig {
-	var out []ToolConfig
-	for _, t := range r.Tools {
-		if !t.Enabled {
-			continue
+// isEmpty reports whether a signal node carries no condition at all (fail-closed).
+func (s ToolAvailabilitySignal) isEmpty() bool {
+	return !s.Always && len(s.Languages) == 0 && s.ConfigFile == "" && s.RequiresCheckout == nil && s.Env == ""
+}
+
+// isEmptyExpr reports whether the whole expression is empty — no leaf signal and
+// no any_of/all_of children. Distinct from the promoted isEmpty, which only
+// inspects the leaf signal on this node.
+func (a ToolAvailability) isEmptyExpr() bool {
+	return len(a.AnyOf) == 0 && len(a.AllOf) == 0 && a.ToolAvailabilitySignal.isEmpty()
+}
+
+// Eval evaluates an availability expression against the review context.
+// Fail-closed: an empty node is never satisfied.
+func (a ToolAvailability) Eval(rc ReviewContext) bool {
+	if len(a.AnyOf) > 0 {
+		for _, c := range a.AnyOf {
+			if c.Eval(rc) {
+				return true
+			}
 		}
-		if len(t.Languages) == 0 {
-			out = append(out, t)
-			continue
+		return false
+	}
+	if len(a.AllOf) > 0 {
+		for _, c := range a.AllOf {
+			if !c.Eval(rc) {
+				return false
+			}
 		}
-		for _, l := range t.Languages {
-			if l == lang {
-				out = append(out, t)
+		return true
+	}
+	// Leaf signal node: all set signals are ANDed.
+	if a.isEmpty() {
+		return false
+	}
+	if a.Always {
+		return true
+	}
+	if len(a.Languages) > 0 {
+		hit := false
+		for _, l := range a.Languages {
+			if rc.Languages[l] {
+				hit = true
 				break
 			}
 		}
+		if !hit {
+			return false
+		}
+	}
+	if a.ConfigFile != "" {
+		if !rc.ConfigFiles[a.ConfigFile] {
+			return false
+		}
+	}
+	if a.RequiresCheckout != nil && *a.RequiresCheckout {
+		if !rc.CheckoutOK {
+			return false
+		}
+	}
+	if a.Env != "" {
+		if v, ok := rc.Env[a.Env]; !ok || v == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// PlanTools returns the tools whose availability expression is satisfied by the
+// given review context. This is the "availability planning" step.
+func PlanTools(reg *ToolRegistry, rc ReviewContext) []ToolConfig {
+	var out []ToolConfig
+	for _, t := range reg.Tools {
+		if t.Availability.Eval(rc) {
+			out = append(out, t)
+		}
 	}
 	return out
+}
+
+// ToolMatchesLanguage reports whether a tool's availability is relevant to a
+// specific shard language, ignoring non-language constraints (config_file,
+// requires_checkout, env). Used by the deterministic baseline to narrow the
+// planned tool set to the current file without re-evaluating checkout state.
+func ToolMatchesLanguage(t ToolConfig, lang string) bool {
+	if lang == "" {
+		return true
+	}
+	var covers func(a ToolAvailability) bool
+	covers = func(a ToolAvailability) bool {
+		// A node with no language constraint is vacuously satisfied for the language axis.
+		leafOK := len(a.Languages) == 0 || a.LanguagesContains(lang)
+		if len(a.AnyOf) > 0 {
+			for _, c := range a.AnyOf {
+				if covers(c) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(a.AllOf) > 0 {
+			for _, c := range a.AllOf {
+				if !covers(c) {
+					return false
+				}
+			}
+			return leafOK
+		}
+		return leafOK
+	}
+	return covers(t.Availability)
+}
+
+// LanguagesContains reports whether the leaf signal lists the given language.
+func (s ToolAvailabilitySignal) LanguagesContains(lang string) bool {
+	for _, l := range s.Languages {
+		if l == lang {
+			return true
+		}
+	}
+	return false
 }

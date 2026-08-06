@@ -38,6 +38,8 @@ var ErrBudgetExceeded = fmt.Errorf("llm call skipped: budget exceeded")
 
 // CompletionRequest is the input to a single LLM call.
 // In the new registry-based path, BudgetCtx is not used (caller passes ModelEndpoint).
+// When Messages is non-empty it takes precedence over SystemPrompt/UserPrompt
+// (used by the agentic tool-selection loop). Tools/ToolChoice enable function calling.
 type CompletionRequest struct {
 	TaskID       string
 	ShardID      string
@@ -45,11 +47,41 @@ type CompletionRequest struct {
 	UserPrompt   string
 	MaxTokens    int
 	BudgetCtx    BudgetContext // legacy field; ignored in registry-based Complete
+
+	Messages   []Message      // when set, overrides System/User
+	Tools      []FunctionSpec // function-calling tool catalog
+	ToolChoice string         // "auto" | "none" | "required"
+}
+
+// FunctionSpec describes a tool the LLM may call via function calling.
+type FunctionSpec struct {
+	Name        string
+	Description string
+	Parameters  map[string]any // JSON Schema object
+}
+
+// ToolCall is a function call requested by the model.
+type ToolCall struct {
+	ID        string
+	Name      string
+	Arguments map[string]any // parsed from the JSON string; nil if unparseable
+	ParseErr  string         // non-empty when Arguments could not be parsed
+}
+
+// Message is a single chat message (supports tool calls / results).
+type Message struct {
+	Role       string
+	Content    string
+	ToolCallID string   // for role=tool
+	Name       string   // for role=tool (function name)
+	ToolCalls  []ToolCall
 }
 
 // CompletionResponse is the output from a single LLM call.
 type CompletionResponse struct {
-	Content string
+	Content      string
+	ToolCalls    []ToolCall
+	FinishReason string
 	Model        string
 	InputTokens  int
 	OutputTokens int
@@ -124,26 +156,124 @@ func NewRegistryGateway(registry *config.ModelRegistry) *Gateway {
 
 // -------- OpenAI-compatible wire types --------
 
+type openAITool struct {
+	Type     string `json:"type"` // "function"
+	Function struct {
+		Name        string         `json:"name"`
+		Description string         `json:"description"`
+		Parameters  map[string]any `json:"parameters"`
+	} `json:"function"`
+}
+
+type openAIToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"` // "function"
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"` // JSON string
+	} `json:"function"`
+}
+
 type openAIRequest struct {
 	Model     string          `json:"model"`
 	Messages  []openAIMessage `json:"messages"`
 	MaxTokens int             `json:"max_tokens,omitempty"`
+	Tools     []openAITool    `json:"tools,omitempty"`
+	ToolChoice string         `json:"tool_choice,omitempty"`
 }
 
 type openAIMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string         `json:"role"`
+	Content    string         `json:"content,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+	Name       string         `json:"name,omitempty"`
+	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
 }
 
 type openAIResponse struct {
 	Choices []struct {
-		Message openAIMessage `json:"message"`
+		Message      openAIMessage `json:"message"`
+		FinishReason string        `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
-		PromptTokens int `json:"prompt_tokens"`
+		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 	} `json:"usage"`
 	Model string `json:"model"`
+}
+
+// buildMessages converts a CompletionRequest into wire messages.
+// When req.Messages is non-empty it is used directly; otherwise the
+// SystemPrompt/UserPrompt pair is used.
+func buildMessages(req CompletionRequest) []openAIMessage {
+	if len(req.Messages) > 0 {
+		msgs := make([]openAIMessage, 0, len(req.Messages))
+		for _, m := range req.Messages {
+			om := openAIMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
+			if len(m.ToolCalls) > 0 {
+				om.ToolCalls = make([]openAIToolCall, 0, len(m.ToolCalls))
+				for _, tc := range m.ToolCalls {
+					args, _ := json.Marshal(tc.Arguments)
+					om.ToolCalls = append(om.ToolCalls, openAIToolCall{
+						ID:   tc.ID,
+						Type: "function",
+						Function: struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						}{Name: tc.Name, Arguments: string(args)},
+					})
+				}
+			}
+			msgs = append(msgs, om)
+		}
+		return msgs
+	}
+	return []openAIMessage{
+		{Role: "system", Content: req.SystemPrompt},
+		{Role: "user", Content: req.UserPrompt},
+	}
+}
+
+// buildTools converts FunctionSpec catalog into wire tools.
+func buildTools(tools []FunctionSpec) []openAITool {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]openAITool, 0, len(tools))
+	for _, t := range tools {
+		ot := openAITool{Type: "function"}
+		ot.Function.Name = t.Name
+		ot.Function.Description = t.Description
+		if t.Parameters == nil {
+			ot.Function.Parameters = map[string]any{"type": "object", "properties": map[string]any{}}
+		} else {
+			ot.Function.Parameters = t.Parameters
+		}
+		out = append(out, ot)
+	}
+	return out
+}
+
+// parseToolCalls decodes wire tool_calls into ToolCall values.
+func parseToolCalls(calls []openAIToolCall) []ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]ToolCall, 0, len(calls))
+	for _, c := range calls {
+		tc := ToolCall{ID: c.ID, Name: c.Function.Name}
+		if c.Function.Arguments != "" {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(c.Function.Arguments), &m); err != nil {
+				tc.Arguments = nil
+				tc.ParseErr = err.Error()
+			} else {
+				tc.Arguments = m
+			}
+		}
+		out = append(out, tc)
+	}
+	return out
 }
 
 // -------- Registry-based Complete--------
@@ -163,12 +293,11 @@ func (g *Gateway) CompleteWithEndpoint(ctx context.Context, endpoint config.Mode
 	}
 
 	payload := openAIRequest{
-		Model: endpoint.Model,
-		Messages: []openAIMessage{
-			{Role: "system", Content: req.SystemPrompt},
-			{Role: "user", Content: req.UserPrompt},
-		},
+		Model:     endpoint.Model,
+		Messages:  buildMessages(req),
 		MaxTokens: maxTokens,
+		Tools:     buildTools(req.Tools),
+		ToolChoice: req.ToolChoice,
 	}
 
 	respBody, err := doRequest(ctx, client, endpoint.Provider.BaseURL, endpoint.Provider.APIKey, payload)
@@ -176,14 +305,16 @@ func (g *Gateway) CompleteWithEndpoint(ctx context.Context, endpoint config.Mode
 		return nil, err
 	}
 
-	var oaiResp openAIResponse
-	if err := json.Unmarshal(respBody, &oaiResp); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+	oaiResp, err := decodeResponse(respBody)
+	if err != nil {
+		return nil, err
 	}
 
 	content := ""
+	var toolCalls []ToolCall
 	if len(oaiResp.Choices) > 0 {
 		content = oaiResp.Choices[0].Message.Content
+		toolCalls = parseToolCalls(oaiResp.Choices[0].Message.ToolCalls)
 	}
 
 	inputTokens := oaiResp.Usage.PromptTokens
@@ -192,6 +323,8 @@ func (g *Gateway) CompleteWithEndpoint(ctx context.Context, endpoint config.Mode
 
 	return &CompletionResponse{
 		Content:      content,
+		ToolCalls:    toolCalls,
+		FinishReason: firstFinishReason(oaiResp),
 		Model:        endpoint.Model,
 		InputTokens:  inputTokens,
 		OutputTokens: outputTokens,
@@ -217,11 +350,12 @@ func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*Complet
 		outputRate = g.cfg.LightweightRates.OutputRate
 	}
 
-	userPrompt := req.UserPrompt
+	// Compress tier shortens the user prompt. Applied to the request copy so that
+	// buildMessages below sees the truncated text.
 	if req.BudgetCtx.Tier == TierCompress {
-		maxLen := int(float64(len(userPrompt)) * 0.6)
-		if maxLen < len(userPrompt) {
-			userPrompt = userPrompt[:maxLen] + "\n[context compressed due to budget]"
+		maxLen := int(float64(len(req.UserPrompt)) * 0.6)
+		if maxLen < len(req.UserPrompt) {
+			req.UserPrompt = req.UserPrompt[:maxLen] + "\n[context compressed due to budget]"
 		}
 	}
 
@@ -231,12 +365,11 @@ func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*Complet
 	}
 
 	payload := openAIRequest{
-		Model: model,
-		Messages: []openAIMessage{
-			{Role: "system", Content: req.SystemPrompt},
-			{Role: "user", Content: userPrompt},
-		},
-		MaxTokens: maxTokens,
+		Model:      model,
+		Messages:   buildMessages(req),
+		MaxTokens:  maxTokens,
+		Tools:      buildTools(req.Tools),
+		ToolChoice: req.ToolChoice,
 	}
 
 	respBody, err := doRequest(ctx, g.client, g.cfg.BaseURL, g.cfg.APIKey, payload)
@@ -244,14 +377,16 @@ func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*Complet
 		return nil, err
 	}
 
-	var oaiResp openAIResponse
-	if err := json.Unmarshal(respBody, &oaiResp); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+	oaiResp, err := decodeResponse(respBody)
+	if err != nil {
+		return nil, err
 	}
 
 	content := ""
+	var toolCalls []ToolCall
 	if len(oaiResp.Choices) > 0 {
 		content = oaiResp.Choices[0].Message.Content
+		toolCalls = parseToolCalls(oaiResp.Choices[0].Message.ToolCalls)
 	}
 
 	inputTokens := oaiResp.Usage.PromptTokens
@@ -260,6 +395,8 @@ func (g *Gateway) Complete(ctx context.Context, req CompletionRequest) (*Complet
 
 	return &CompletionResponse{
 		Content:      content,
+		ToolCalls:    toolCalls,
+		FinishReason: firstFinishReason(oaiResp),
 		Model:        model,
 		InputTokens:  inputTokens,
 		OutputTokens: outputTokens,
@@ -313,4 +450,20 @@ func doRequest(ctx context.Context, client *http.Client, baseURL, apiKey string,
 
 func computeCost(inputTokens, outputTokens, inputRate, outputRate int64) int64 {
 	return (inputTokens*inputRate)/1000 + (outputTokens*outputRate)/1000
+}
+
+// decodeResponse unmarshals an OpenAI-compatible response, tolerating missing fields.
+func decodeResponse(body []byte) (openAIResponse, error) {
+	var oaiResp openAIResponse
+	if err := json.Unmarshal(body, &oaiResp); err != nil {
+		return openAIResponse{}, fmt.Errorf("unmarshal response: %w", err)
+	}
+	return oaiResp, nil
+}
+
+func firstFinishReason(oaiResp openAIResponse) string {
+	if len(oaiResp.Choices) > 0 {
+		return oaiResp.Choices[0].FinishReason
+	}
+	return ""
 }

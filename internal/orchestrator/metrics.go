@@ -11,6 +11,7 @@ var Metrics = struct {
 	ShardsProcessed   prometheus.Counter
 	CommentsPublished prometheus.Counter
 	ToolFailures      prometheus.Counter
+	ToolRejected      prometheus.Counter
 	LLMErrors         prometheus.Counter
 	ShardDuration     prometheus.Histogram
 	LLMCallDuration   prometheus.Histogram
@@ -31,6 +32,10 @@ var Metrics = struct {
 	ToolFailures: promauto.NewCounter(prometheus.CounterOpts{
 		Name: "codereview_tool_failures_total",
 		Help: "Total number of tool execution failures",
+	}),
+	ToolRejected: promauto.NewCounter(prometheus.CounterOpts{
+		Name: "codereview_tool_rejected_total",
+		Help: "Total number of LLM-requested tool calls rejected (unknown tool or invalid args)",
 	}),
 	LLMErrors: promauto.NewCounter(prometheus.CounterOpts{
 		Name: "codereview_llm_errors_total",

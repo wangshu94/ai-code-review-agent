@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/codereview/agent/internal/config"
 	"github.com/codereview/agent/internal/sandbox"
 )
 
@@ -63,6 +64,26 @@ OUTPUT FORMAT (use these exact section headings):
 [If nothing required: - [ ] None]
 
 Keep the report concise. Do not pad with praise or filler text.`
+
+// agenticSystemPrompt extends the review instructions with tool-use guidance.
+// It is used when the model is given the planned tool catalog as callable
+// functions and may decide for itself which (if any) to invoke.
+const agenticSystemPrompt = systemPrompt + `
+
+## Tool use
+
+You have been given a catalog of static-analysis tools as callable functions.
+They are the ONLY tools available — you cannot run arbitrary shell commands.
+
+Guidelines:
+- Call a tool only when its output would change your review of THIS diff.
+- Prefer at most 1-2 tool calls; each call costs time and budget.
+- Pass a "target" argument only when narrowing the scan to the changed file helps.
+  It must be a path relative to the repository root.
+- If the diff is small, self-explanatory, or the tools cannot say anything useful
+  about it, skip tools entirely and answer directly.
+- When a tool call fails or is rejected, do not retry it with the same arguments.
+- Once you have the information you need, stop calling tools and write the review.`
 
 // safeTokenRatio is how much of maxContextTokens to use for input (70%), leaving 30% for output.
 const safeTokenRatio = 0.70
@@ -178,6 +199,40 @@ func (b *ContextBuilder) BuildRequest(
 	}
 
 	return sys, user
+}
+
+// BuildAgenticRequest assembles the prompts for an agentic (function-calling)
+// per-shard review. It reuses BuildRequest's truncation logic for the diff and
+// tool-result sections, then appends a human-readable listing of the tool catalog
+// so the model knows what is on offer even if the provider drops tool metadata.
+func (b *ContextBuilder) BuildAgenticRequest(
+	prTitle, prDescription, filePath, patch string,
+	tools []config.ToolConfig,
+	toolResults []*sandbox.ToolResult,
+	traceID string,
+	maxContextTokens int,
+) (systemP, userP string) {
+	_, user := b.BuildRequest(prTitle, prDescription, filePath, patch, toolResults, traceID, maxContextTokens)
+	sys := strings.ReplaceAll(agenticSystemPrompt, "{TRACE_ID}", traceID)
+	return sys, user + buildToolCatalogSection(tools)
+}
+
+// buildToolCatalogSection renders the planned tool catalog as Markdown.
+func buildToolCatalogSection(tools []config.ToolConfig) string {
+	if len(tools) == 0 {
+		return "\n## Available Tools\n\nNone are available for this change; review the diff directly.\n"
+	}
+	var sb strings.Builder
+	sb.WriteString("\n## Available Tools\n\n")
+	for _, t := range tools {
+		desc := t.Description
+		if desc == "" {
+			desc = t.Command
+		}
+		sb.WriteString(fmt.Sprintf("- `%s`: %s\n", t.Name, desc))
+	}
+	sb.WriteString("\nCall a tool only if its result would change your review.\n")
+	return sb.String()
 }
 
 func (b *ContextBuilder) buildUserPrompt(
