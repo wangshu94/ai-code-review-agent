@@ -13,15 +13,16 @@ import (
 // -------- Tool / Rule registry (existing) --------
 
 type ToolConfig struct {
-	Name string   `yaml:"name"`
-	Description    string   `yaml:"description"`
-	Command        string   `yaml:"command"`
-	Args           []string `yaml:"args"`
-	TimeoutSeconds int      `yaml:"timeout_seconds"`
-	Sandbox        bool     `yaml:"sandbox"`
-	OutputFormat   string   `yaml:"output_format"`
-	Enabled        bool     `yaml:"enabled"`
-	Languages      []string `yaml:"languages"`
+	Name             string   `yaml:"name"`
+	Description      string   `yaml:"description"`
+	Command          string   `yaml:"command"`
+	Args             []string `yaml:"args"`
+	TimeoutSeconds   int      `yaml:"timeout_seconds"`
+	Sandbox          bool     `yaml:"sandbox"`
+	OutputFormat     string   `yaml:"output_format"`
+	Enabled          bool     `yaml:"enabled"`
+	Languages        []string `yaml:"languages"`
+	RequiresCheckout bool     `yaml:"requires_checkout"` // skip when no workspace checkout is available
 }
 
 type ToolRegistry struct {

@@ -125,6 +125,52 @@ func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 }
 
+// PRInfo holds the metadata needed for workspace checkout.
+type PRInfo struct {
+	CloneURL   string // HTTPS clone URL of the head repo
+	HeadBranch string // head branch name (head.ref)
+	HeadSHA    string // head commit SHA
+}
+
+// GetPRInfo fetches the clone URL and head branch for a PR.
+// This is used by the workspace checkout to clone the PR branch.
+func (c *Client) GetPRInfo(ctx context.Context, repo string, prNumber int) (*PRInfo, error) {
+	url := fmt.Sprintf("%s/repos/%s/pulls/%d", githubAPIBase, repo, prNumber)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setHeaders(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("get PR info: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("github PR info %d: %s", resp.StatusCode, string(body))
+	}
+
+	var pr struct {
+		Head struct {
+			SHA string `json:"sha"`
+			Ref string `json:"ref"` // branch name
+			Repo struct {
+				CloneURL string `json:"clone_url"`
+			} `json:"repo"`
+		} `json:"head"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+		return nil, fmt.Errorf("decode PR info: %w", err)
+	}
+	return &PRInfo{
+		CloneURL:   pr.Head.Repo.CloneURL,
+		HeadBranch: pr.Head.Ref,
+		HeadSHA:    pr.Head.SHA,
+	}, nil
+}
+
 // extractNextLink parses the "next" URL from a GitHub Link header.
 func extractNextLink(linkHeader string) string {
 	for _, part := range bytes.Split([]byte(linkHeader), []byte(",")) {

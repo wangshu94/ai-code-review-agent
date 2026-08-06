@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/codereview/agent/internal/orchestrator/workspace"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 
@@ -179,6 +181,39 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 		return fmt.Errorf("create shards: %w", err)
 	}
 
+	//---- Workspace checkout (per-task, best-effort) ----
+	// Try to clone the PR branch into a temp dir so that requires_checkout tools
+	// (tsc, eslint) can run against the full source tree.
+	// If checkout fails, those tools are skipped; semgrep still runs on diff patches.
+	var workspaceDir string
+	if task.Platform == "github" && w.cfg.AppConfig.GitHubToken != "" {
+		prInfo, prInfoErr := githubclient.NewClient(w.cfg.AppConfig.GitHubToken).GetPRInfo(ctx, task.Repo, task.PRNumber)
+		if prInfoErr != nil {
+			taskLog.WarnContext(ctx, "failed to get PR info for checkout", logger.Err(prInfoErr))
+		} else {
+			authedURL := workspace.InjectToken(prInfo.CloneURL, w.cfg.AppConfig.GitHubToken)
+			checkoutCtx, checkoutCancel := context.WithTimeout(ctx, 120*time.Second)
+			result := workspace.Checkout(checkoutCtx, authedURL, prInfo.HeadBranch, task.ID)
+			checkoutCancel()
+			if result.Success {
+				workspaceDir = result.Dir
+				taskLog.InfoContext(ctx, "workspace checked out",
+					slog.String("dir", workspaceDir),
+					slog.String("branch", prInfo.HeadBranch))
+				defer func() {
+					if delErr := workspace.Delete(workspaceDir); delErr != nil {
+						taskLog.WarnContext(ctx, "workspace cleanup failed", logger.Err(delErr))
+					} else {
+						taskLog.InfoContext(ctx, "workspace deleted")
+					}
+				}()
+			} else {
+				taskLog.WarnContext(ctx, "workspace checkout failed, using diff-only tools",
+					slog.String("output", result.Output))
+			}
+		}
+	}
+
 	// Load checkpoint.
 	resumeFrom, err := w.checkpoint.Load(ctx, taskID, task.CheckpointShard)
 	if err != nil {
@@ -242,7 +277,7 @@ func (w *Worker) processTask(ctx context.Context, taskID string) error {
 		_ = w.cfg.DB.UpdateShardStatus(ctx, dbShard.ID, "processing", "running", "pending")
 
 		shardStart := time.Now()
-		comments, err := w.processShard(ctx, task, dbShard, shard, prTitle, prDesc)
+		comments, err := w.processShard(ctx, task, dbShard, shard, prTitle, prDesc, workspaceDir)
 		Metrics.ShardDuration.Observe(time.Since(shardStart).Seconds())
 		Metrics.ShardsProcessed.Inc()
 
@@ -274,6 +309,7 @@ func (w *Worker) processShard(
 	dbShard *store.ReviewShard,
 	shard *engine.Shard,
 	prTitle, prDesc string,
+	workspaceDir string, // empty = no checkout available; tools with requires_checkout will be skipped
 ) ([]*store.ReviewComment, error) {
 	// Child OTel span for shard processing.
 	tr := telemetry.Tracer("worker")
@@ -291,12 +327,41 @@ func (w *Worker) processShard(
 	_ = w.traceWriter.WriteDiffSnapshot(ctx, task.ID, dbShard.ID, shard.FilePath, shard.Patch)
 
 	// Determine applicable tools for this file's language.
-	tools := w.cfg.ToolReg.EnabledToolsForLanguage(shard.Language)
+	allTools := w.cfg.ToolReg.EnabledToolsForLanguage(shard.Language)
+
+	// Use a runner pointing at the checked-out workspace (or "" if checkout failed).
+	shardRunner := sandbox.NewRunner(workspaceDir)
 
 	var toolResults []*sandbox.ToolResult
 	var toolRunIDs []string
 
-	for _, tool := range tools {
+	for _, tool := range allTools {
+		// Skip tools that need a full project checkout when none is available.
+		if tool.RequiresCheckout && workspaceDir == "" {
+			shardLog.InfoContext(ctx, "skipping tool (no workspace)",
+				slog.String(logger.KeyTool, tool.Name))
+			continue
+		}
+
+		// For semgrep without a workspace: scan the shard patch written to a temp file.
+		// For semgrep with a workspace: scan the workspace directory.
+		runTool := tool
+		if tool.Name == "semgrep" {
+			if workspaceDir != "" {
+				// Append workspace dir as the scan target
+				runTool.Args = append(append([]string{}, tool.Args...), workspaceDir)
+			} else if shard.Patch != "" {
+				// Write patch to temp file and scan it
+				tmpF, tmpErr := os.CreateTemp("", "semgrep-patch-*.diff")
+				if tmpErr == nil {
+					_, _ = tmpF.WriteString(shard.Patch)
+					tmpF.Close()
+					defer os.Remove(tmpF.Name())
+					runTool.Args = append(append([]string{}, tool.Args...), tmpF.Name())
+				}
+			}
+		}
+
 		toolStart := time.Now()
 
 		// Child span per tool execution.
@@ -316,7 +381,7 @@ func (w *Worker) processShard(
 		}
 		_ = w.cfg.DB.CreateToolRun(ctx, tr2)
 
-		result, runErr := w.sandboxRunner.Run(ctx, tool)
+		result, runErr := shardRunner.Run(ctx, runTool)
 		fin := time.Now()
 		tr2.FinishedAt = &fin
 		Metrics.ToolExecDuration.Observe(time.Since(toolStart).Seconds())

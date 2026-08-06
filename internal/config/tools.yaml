@@ -1,12 +1,13 @@
 version: "1.0"
 # Tool execution modes:
 #   sandbox: true— runs inside Docker container (isolated, requires pre-built image)
-#   sandbox: false — runs directly on host (no Docker needed, suitable for local dev)
+#   sandbox: false — runs directly on host (no Docker needed)
 #
-# Important: tsc and eslint require a FULL project checkout with node_modules to run.
-# They cannot meaningfully analyze a diff snippet without the complete source tree.
-# To use them, point workspaceDir at a checked-out copy of the repo being reviewed.
-# For now they are disabled; re-enable when workspace checkout is implemented.
+# requires_checkout: true  — needs a full project checkout (tsc, eslint, golangci-lint)
+# requires_checkout: false — can run on diff patch files only (semgrep)
+#
+# Tools with requires_checkout: true are automatically skipped when workspace
+# checkout fails. Semgrep (requires_checkout: false) runs as fallback in that case.
 tools:
   - name: typecheck
     description: "TypeScript type checking via tsc"
@@ -15,7 +16,8 @@ tools:
     timeout_seconds: 60
     sandbox: false
     output_format: "text"
-    enabled: false # needs full repo checkout with node_modules; diff-only analysis not supported
+    enabled: true
+    requires_checkout: true
     languages: ["typescript"]
 
   - name: eslint
@@ -25,7 +27,8 @@ tools:
     timeout_seconds: 60
     sandbox: false
     output_format: "json"
-    enabled: false # needs full repo checkout with node_modules; diff-only analysis not supported
+    enabled: true
+    requires_checkout: true
     languages: ["javascript", "typescript"]
 
   - name: golangci-lint
@@ -35,8 +38,20 @@ tools:
     timeout_seconds: 120
     sandbox: false
     output_format: "json"
-    enabled: false # needs full repo checkout; install golangci-lint first
+    enabled: false
+    requires_checkout: true
     languages: ["go"]
+
+  - name: semgrep
+    description: "Semgrep static analysis — works on diff files, no checkout needed"
+    command: "semgrep"
+    args: ["scan", "--config=auto", "--json", "--quiet"]
+    timeout_seconds: 120
+    sandbox: false
+    output_format: "json"
+    enabled: true
+    requires_checkout: false
+    languages: []
 
   - name: secret_scan
     description: "Scan for secrets and credentials in diff"
@@ -45,5 +60,6 @@ tools:
     timeout_seconds: 30
     sandbox: false
     output_format: "json"
-    enabled: false # secret-scan binary not installed; regex-based scanning is done in preprocessor.go
+    enabled: false
+    requires_checkout: false
     languages: []
