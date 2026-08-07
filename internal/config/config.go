@@ -52,6 +52,9 @@ type Config struct {
 	AgenticTools         bool // when true, the LLM selects which catalog tools to run per shard
 	AgenticMaxIterations int  // max tool-call round-trips per shard
 
+	// Tracing
+	InlineTrace bool // when true, append a collapsible full trace block to high-confidence PR comments (default on; set INLINE_TRACE=false to disable)
+
 	// Server
 	APIPort string
 }
@@ -86,6 +89,7 @@ func Load() (*Config, error) {
 		ModelsConfigPath:        getEnv("MODELS_CONFIG_PATH", "internal/config/models.yaml"),
 		AgenticTools:            getEnvBool("AGENTIC_TOOLS", true),
 		AgenticMaxIterations:    getEnvInt("AGENTIC_MAX_ITERATIONS", 4),
+		InlineTrace:             getEnvBool("INLINE_TRACE", true),
 		APIPort:                 getEnv("API_PORT", "8080"),
 	}
 

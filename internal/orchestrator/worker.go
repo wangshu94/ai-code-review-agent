@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -548,10 +547,10 @@ func (w *Worker) processShard(
 		_ = w.cfg.DB.CreateLLMCall(ctx, lc)
 	}
 
-	// Build inline trace block if INLINE_TRACE env var is set.
+	// Build inline trace block (default-on; disable via INLINE_TRACE=false).
 	// Only appended to high-confidence comments when publishing inline.
 	var inlineTraceBlock string
-	if os.Getenv("INLINE_TRACE") == "true" && llmCallID != "" && userP != "" {
+	if w.cfg.AppConfig.InlineTrace && llmCallID != "" && userP != "" {
 		inlineTraceBlock = buildInlineTraceBlock(
 			activeEndpoint.Model,
 			shard.Patch,
@@ -722,7 +721,7 @@ func (w *Worker) fetchGitHubDiff(ctx context.Context, task *store.ReviewTask) ([
 
 // buildInlineTraceBlock creates a collapsed Markdown<details> block containing
 // the diff, prompt, and model response for a review comment.
-// This is appended to high-confidence comment bodies when INLINE_TRACE=true.
+// This is appended to high-confidence comment bodies when InlineTrace is enabled (default on; INLINE_TRACE=false to disable).
 func buildInlineTraceBlock(model, patch string, toolResults []*sandbox.ToolResult, prompt, response string, inputTokens, outputTokens int, costUnits int64) string {
 	var sb strings.Builder
 
